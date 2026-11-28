@@ -16,8 +16,8 @@ $RollbackRoot = Join-Path $DataDir "backups\upgrade-rollback"
 $RollbackProgram = Join-Path $RollbackRoot "program"
 $RollbackState = Join-Path $RollbackRoot "state.json"
 $InstallLog = Join-Path $DataDir "logs\installer.log"
-$NotificationAgentScript = Join-Path $InstallDir "app\dist\server\notification-agent.js"
 $NotificationTaskName = "OzonGMVNotifications"
+$RuntimeNodePath = [IO.Path]::GetFullPath((Join-Path $InstallDir "runtime\node.exe"))
 
 function Write-InstallLog([string]$Message) {
   try {
@@ -69,14 +69,70 @@ function Stop-OzonService {
   Write-InstallLog "Service is stopped after $([int]$stopTimer.Elapsed.TotalSeconds) seconds."
 }
 
-function Stop-NotificationAgent {
-  $nodeProcesses = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue
-  foreach ($process in $nodeProcesses) {
-    if ($process.CommandLine -and $process.CommandLine.Contains($NotificationAgentScript)) {
-      Write-InstallLog "Stopping verified notification agent PID $($process.ProcessId)."
-      Invoke-CimMethod -InputObject $process -MethodName Terminate | Out-Null
+function Stop-NotificationTask {
+  $task = Get-ScheduledTask -TaskName $NotificationTaskName -ErrorAction SilentlyContinue
+  if (-not $task) {
+    Write-InstallLog "Notification task stop skipped; task is not registered."
+    return
+  }
+  if ($task.State -eq "Running") {
+    Write-InstallLog "Stopping notification scheduled task before replacing the runtime."
+    Stop-ScheduledTask -TaskName $NotificationTaskName -ErrorAction Stop
+  }
+  for ($attempt = 0; $attempt -lt 20; $attempt += 1) {
+    $task = Get-ScheduledTask -TaskName $NotificationTaskName -ErrorAction SilentlyContinue
+    if (-not $task -or $task.State -ne "Running") {
+      Write-InstallLog "Notification scheduled task is stopped."
+      return
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  throw "Notification scheduled task remained running after stop was requested."
+}
+
+function Get-OzonRuntimeProcesses {
+  @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -and [IO.Path]::GetFullPath([string]$_.ExecutablePath) -ieq $RuntimeNodePath
+  })
+}
+
+function Stop-OzonRuntimeProcesses {
+  $processes = @(Get-OzonRuntimeProcesses)
+  foreach ($process in $processes) {
+    Write-InstallLog "Stopping verified bundled runtime PID $($process.ProcessId): $($process.CommandLine)"
+    Invoke-CimMethod -InputObject $process -MethodName Terminate | Out-Null
+  }
+  for ($attempt = 0; $attempt -lt 30; $attempt += 1) {
+    $remaining = @(Get-OzonRuntimeProcesses)
+    if ($remaining.Count -eq 0) {
+      Write-InstallLog "No bundled runtime processes remain."
+      return
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  $remainingPids = (@(Get-OzonRuntimeProcesses) | ForEach-Object { $_.ProcessId }) -join ","
+  throw "Bundled runtime processes remained after termination (PIDs: $remainingPids)."
+}
+
+function Assert-RuntimeNodeUnlocked {
+  if (-not (Test-Path -LiteralPath $RuntimeNodePath)) {
+    return
+  }
+  $lastError = $null
+  for ($attempt = 0; $attempt -lt 20; $attempt += 1) {
+    $stream = $null
+    try {
+      $stream = [IO.File]::Open($RuntimeNodePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      Write-InstallLog "Bundled runtime file is unlocked and ready to replace."
+      return
+    } catch {
+      $lastError = $_.Exception.Message
+      Start-Sleep -Milliseconds 500
+    } finally {
+      if ($stream) { $stream.Dispose() }
     }
   }
+  throw "Bundled runtime is still locked after process cleanup: $lastError"
 }
 
 function Remove-NotificationTask {
@@ -125,7 +181,9 @@ function Save-DetectedProxy {
 }
 
 function Restore-PreviousVersion {
+  Stop-NotificationTask
   Stop-OzonService
+  Stop-OzonRuntimeProcesses
   Unregister-OzonService
   if (-not (Test-Path $RollbackProgram)) {
     return
@@ -160,10 +218,11 @@ if ($Phase -eq "prepare") {
   Write-InstallLog "Existing install detected: $(Test-Path (Join-Path $InstallDir 'runtime\node.exe')); service registered: $serviceWasInstalled."
   if (Test-Path (Join-Path $InstallDir "runtime\node.exe")) {
     try {
-      Write-InstallLog "Stopping notification agent."
-      Stop-NotificationAgent
-      Write-InstallLog "Notification agent stop step completed."
+      Write-InstallLog "Stopping notification task."
+      Stop-NotificationTask
+      Write-InstallLog "Notification task stop step completed."
       Stop-OzonService
+      Stop-OzonRuntimeProcesses
       $maintenance = Join-Path $InstallDir "app\dist\server\maintenance.js"
       if (Test-Path $maintenance) {
         $backupTimer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -211,6 +270,8 @@ if ($Phase -eq "prepare") {
       Write-InstallLog "Rollback state saved."
       Write-InstallLog "Unregistering the old service."
       Unregister-OzonService
+      Stop-OzonRuntimeProcesses
+      Assert-RuntimeNodeUnlocked
       Write-InstallLog "Old service unregistered; upgrade preparation completed."
     } catch {
       Write-InstallLog "Upgrade preparation failed: $($_.Exception.Message)"
@@ -218,6 +279,7 @@ if ($Phase -eq "prepare") {
         Write-InstallLog "Attempting to restart the existing service after preparation failure."
         Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
       }
+      Start-NotificationTask
       throw
     }
   }
@@ -225,9 +287,10 @@ if ($Phase -eq "prepare") {
 }
 
 if ($Phase -eq "uninstall") {
-  Stop-NotificationAgent
-  Remove-NotificationTask
+  Stop-NotificationTask
   Stop-OzonService
+  Stop-OzonRuntimeProcesses
+  Remove-NotificationTask
   Unregister-OzonService
   & netsh.exe advfirewall firewall delete rule name="Ozon GMV Wallboard (Private LAN)" | Out-Null
   & netsh.exe advfirewall firewall delete rule name="Ozon GMV Wallboard (Tailscale)" | Out-Null
