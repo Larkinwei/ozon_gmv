@@ -36,8 +36,11 @@ describe("desktop notification service installers", () => {
     expect(installer).toContain("runasoriginaluser waituntilterminated");
     expect(installer).toContain('AppUserModelID: "com.ozon.gmv-dashboard"');
     const serviceInstaller = readFileSync("installer/windows/install-service.ps1", "utf8");
-    expect(serviceInstaller).toContain("Stop-NotificationAgent");
-    expect(serviceInstaller).toContain("$process.CommandLine.Contains($NotificationAgentScript)");
+    expect(serviceInstaller).toContain("Stop-NotificationTask");
+    expect(serviceInstaller).toContain("Stop-ScheduledTask -TaskName $NotificationTaskName");
+    expect(serviceInstaller).toContain("Stop-OzonRuntimeProcesses");
+    expect(serviceInstaller).toContain("$_.ExecutablePath");
+    expect(serviceInstaller).toContain("Assert-RuntimeNodeUnlocked");
     expect(serviceInstaller).toContain("Remove-NotificationTask");
     const taskManager = readFileSync("installer/windows/manage-notifier.ps1", "utf8");
     expect(taskManager).toContain('New-ScheduledTaskTrigger -AtLogOn');
