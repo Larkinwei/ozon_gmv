@@ -9,6 +9,7 @@ import { SettingsRepository } from "../src/server/db/settings-repository";
 import { ProxySettingsService } from "../src/server/services/proxy-settings-service";
 import {
   compareVersions,
+  createWindowsInstallerHandoff,
   UpdateService,
   verifyUpdateManifest,
 } from "../src/server/services/update-service";
@@ -47,6 +48,22 @@ describe("signed Windows updates", () => {
     expect(compareVersions("1.1.0", "1.1.0")).toBe(0);
     expect(compareVersions("1.0.9", "1.1.0")).toBe(-1);
     expect(() => compareVersions("1.1.0-beta", "1.1.0")).toThrow("无效的软件版本");
+  });
+
+  it("hands the installer to WMI so WinSW cannot terminate it with the service tree", () => {
+    const installerPath = "C:\\ProgramData\\Ozon GMV Dashboard\\updates\\OzonGMV-Setup-1.6.12.exe";
+    const handoff = createWindowsInstallerHandoff(installerPath, "C:\\Windows");
+    const launcherScript = Buffer.from(handoff.launcherArguments.at(-1)!, "base64").toString("utf16le");
+    const handoffEncodedCommand = handoff.handoffCommandLine.match(/-EncodedCommand ([A-Za-z0-9+/=]+)$/)?.[1];
+
+    expect(handoff.launcherPath).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    expect(launcherScript).toContain("Invoke-CimMethod -ClassName Win32_Process -MethodName Create");
+    expect(handoffEncodedCommand).toBeTruthy();
+    const handoffScript = Buffer.from(handoffEncodedCommand!, "base64").toString("utf16le");
+    expect(handoffScript).toContain("Start-Sleep -Seconds 3");
+    expect(handoffScript).toContain("Start-Process -FilePath $installerPath");
+    expect(handoffScript).toContain(Buffer.from(installerPath, "utf8").toString("base64"));
+    expect(handoff.handoffCommandLine).not.toContain(installerPath);
   });
 
   it("verifies exact bytes and rejects signed URLs outside the allowlist", () => {

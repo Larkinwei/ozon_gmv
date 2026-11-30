@@ -12,7 +12,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, win32 } from "node:path";
 
 import { z } from "zod";
 
@@ -128,6 +128,88 @@ async function existingSize(path: string): Promise<number> {
   }
 }
 
+interface WindowsInstallerHandoff {
+  launcherPath: string;
+  launcherArguments: string[];
+  handoffCommandLine: string;
+}
+
+function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * Builds a two-stage Windows update handoff. WinSW terminates every descendant
+ * of the dashboard service while stopping it, even when Node used `detached`.
+ * WMI creates the delayed PowerShell handoff under WmiPrvSE instead, so the
+ * installer survives the service shutdown and can register the new version.
+ */
+export function createWindowsInstallerHandoff(
+  installerPath: string,
+  systemRoot = process.env.SystemRoot ?? "C:\\Windows",
+): WindowsInstallerHandoff {
+  const launcherPath = win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const installerPathBase64 = Buffer.from(installerPath, "utf8").toString("base64");
+  const handoffScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "Start-Sleep -Seconds 3",
+    `$installerPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${installerPathBase64}'))`,
+    "if (-not (Test-Path -LiteralPath $installerPath)) { throw 'Verified installer is missing.' }",
+    "$installer = Start-Process -FilePath $installerPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -WindowStyle Hidden -Wait -PassThru",
+    "exit $installer.ExitCode",
+  ].join("\n");
+  const handoffCommandLine = [
+    `\"${launcherPath}\"`,
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle Hidden",
+    "-ExecutionPolicy Bypass",
+    `-EncodedCommand ${encodePowerShellCommand(handoffScript)}`,
+  ].join(" ");
+  const handoffCommandLineBase64 = Buffer.from(handoffCommandLine, "utf8").toString("base64");
+  const launcherScript = [
+    "$ErrorActionPreference = 'Stop'",
+    `$commandLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${handoffCommandLineBase64}'))`,
+    "$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine }",
+    "if ([int]$result.ReturnValue -ne 0 -or [int]$result.ProcessId -le 0) { throw \"WMI update handoff failed: $($result.ReturnValue)\" }",
+  ].join("\n");
+  return {
+    launcherPath,
+    launcherArguments: [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      encodePowerShellCommand(launcherScript),
+    ],
+    handoffCommandLine,
+  };
+}
+
+async function launchWindowsInstaller(installerPath: string): Promise<void> {
+  const handoff = createWindowsInstallerHandoff(installerPath);
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(handoff.launcherPath, handoff.launcherArguments, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      reject(new Error(`无法将安装器交给独立系统进程${stderr.trim() ? `：${stderr.trim()}` : `（退出码 ${code ?? "unknown"}）`}`));
+    });
+  });
+}
+
 /** Owns the single Windows-only signed update task and its observable state. */
 export class UpdateService {
   private readonly updatesDir: string;
@@ -150,18 +232,7 @@ export class UpdateService {
     this.platform = options.platform ?? process.platform;
     this.publicKey = options.publicKey ?? RELEASE_UPDATE_PUBLIC_KEY;
     this.now = options.now ?? (() => new Date());
-    this.launchInstaller = options.launchInstaller ?? ((path) => new Promise<void>((resolve, reject) => {
-      const child = spawn(path, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.once("error", reject);
-      child.once("spawn", () => {
-        child.unref();
-        resolve();
-      });
-    }));
+    this.launchInstaller = options.launchInstaller ?? launchWindowsInstaller;
     const supported = config.UPDATE_ENABLED && this.platform === "win32";
     this.state = {
       supported,
