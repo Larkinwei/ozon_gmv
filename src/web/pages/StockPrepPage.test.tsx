@@ -278,7 +278,7 @@ describe("StockPrepPage", () => {
     vi.mocked(api.fetchStockPrepConnection).mockResolvedValue({ platform: "darwin", feishu: { connected: true, profile: "ozon-team-wiki", userName: "刘建伟", message: "ok", appIdConfigured: false, appSecretConfigured: false, authorization: null }, configuredStoreCount: 1, browserBridge: { ready: true, message: "connected" }, dropshipSuppliers: [] });
     vi.mocked(api.fetchStockPrepState).mockResolvedValue({ source: { url: "https://feishu/base" }, latestBatch: null, connection: {} as api.StockPrepConnection, lastOrderSyncAt: null });
     vi.mocked(api.scanStockPrep).mockResolvedValue({ storeId: "store-1", groups: [{ offerUrl: "https://detail.1688.com/offer/747713283348.html", offerId: "1645-2-XXL", skuId: "6103279203988", imageUrl: null, status: "pending", quantity: 2, error: null, orders: [
-      { postingNumber: "12345678-order-1", orderNumber: "order-risk", buyerPrefix: "12345678", currentOrderCount: 1, currentOrderIndex: 1, offerId: "1645-2-XXL", imageUrl: null, productName: "蓝底叶子XXL", quantity: 2, orderQuantity: 2, riskLevel: "review", approved: false, state: "pending", error: null, selectedByDefault: false, buyerHistory: { syncState: "complete", syncError: null, ordersInYear: 1, deliveredOrders: 1, cancelledOrders: 0, refusalOrders: 0, returnCount: 0, returnedPieces: 0, latestOutcome: "delivered", latestAt: Date.now() - 86400000, orderSequenceByPostingNumber: { "12345678-order-1": 2 }, recentOrders: [{ postingNumber: "12345678-old-1", status: "delivered", orderAt: Date.now() - 86400000, cancellationInitiator: null, cancellationType: null, returns: [] }] } },
+      { postingNumber: "12345678-order-1", orderNumber: "order-risk", buyerPrefix: "12345678", currentOrderCount: 1, currentOrderIndex: 1, offerId: "1645-2-XXL", imageUrl: null, productName: "蓝底叶子XXL", quantity: 2, orderQuantity: 2, riskLevel: "review", approved: false, state: "pending", error: null, selectedByDefault: false, postingSkuCount: 1, postingPieceCount: 2, postingCanAdd: false, postingBlockReason: "同一发货单中的货号 1645-2-XXL 尚未完成人工风险确认", buyerHistory: { syncState: "complete", syncError: null, ordersInYear: 1, deliveredOrders: 1, cancelledOrders: 0, refusalOrders: 0, returnCount: 0, returnedPieces: 0, latestOutcome: "delivered", latestAt: Date.now() - 86400000, orderSequenceByPostingNumber: { "12345678-order-1": 2 }, recentOrders: [{ postingNumber: "12345678-old-1", status: "delivered", orderAt: Date.now() - 86400000, cancellationInitiator: null, cancellationType: null, returns: [] }] } },
     ] }] });
     vi.mocked(api.approveStockPrepRiskOrder).mockResolvedValue({ approved: true });
     renderPage();
@@ -305,6 +305,10 @@ describe("StockPrepPage", () => {
     await waitFor(() => expect(api.approveStockPrepRiskOrder).toHaveBeenCalledWith("store-1", "12345678"));
     fireEvent.click(screen.getByRole("button", { name: "待采购 · 1 单 · 2 件" }));
     expect(await screen.findByRole("checkbox", { name: "选择订单 12345678-order-1" })).toBeEnabled();
+    const addToCart = screen.getByRole("button", { name: "加入采购车 (1)" });
+    expect(addToCart).toBeEnabled();
+    fireEvent.click(addToCart);
+    expect(screen.getByRole("dialog", { name: "确认加入 1688 采购车" })).toBeInTheDocument();
   });
 
 });

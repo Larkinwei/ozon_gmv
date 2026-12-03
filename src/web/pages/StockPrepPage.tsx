@@ -73,19 +73,72 @@ function updateScanOrders(scan: StockPrepScan, keys: StockPrepOrderKey[], state:
   return { ...scan, groups };
 }
 
-/** Applies an approval change to the visible snapshot without rescanning orders. */
-function updateScanApproval(scan: StockPrepScan, buyerPrefix: string, approved: boolean): StockPrepScan {
+type StockPrepGroup = StockPrepScan["groups"][number];
+type StockPrepOrder = StockPrepGroup["orders"][number];
+
+/** Recomputes whole-posting eligibility after a local risk approval change. */
+function recomputePostingEligibility(scan: StockPrepScan): StockPrepScan {
+  const entriesByPosting = new Map<string, Array<{ group: StockPrepGroup; order: StockPrepOrder }>>();
+  for (const group of scan.groups) {
+    for (const order of group.orders) {
+      const entries = entriesByPosting.get(order.postingNumber) ?? [];
+      entries.push({ group, order });
+      entriesByPosting.set(order.postingNumber, entries);
+    }
+  }
+
+  const eligibility = new Map<string, { canAdd: boolean; blockReason: string | null }>();
+  for (const [postingNumber, entries] of entriesByPosting) {
+    const blocked = entries.find(({ group, order }) => {
+      if (order.riskLevel === "blacklist" || order.riskLevel === "review" && !order.approved) return true;
+      if (order.state === "added") return false;
+      if (!group.offerUrl || !group.skuId || order.state === "unmatched") return true;
+      return !["pending", "failed"].includes(order.state);
+    });
+    const actionable = entries.some(({ group, order }) => Boolean(group.offerUrl && group.skuId) && ["pending", "failed"].includes(order.state));
+    let blockReason: string | null = null;
+    if (blocked) {
+      const { group, order } = blocked;
+      if (order.riskLevel === "blacklist") blockReason = `同一发货单中的货号 ${order.offerId} 命中买家黑名单`;
+      else if (order.riskLevel === "review" && !order.approved) blockReason = `同一发货单中的货号 ${order.offerId} 尚未完成人工风险确认`;
+      else if (!group.offerUrl || !group.skuId || order.state === "unmatched") blockReason = `同一发货单中的货号 ${order.offerId} ${order.error ?? group.error ?? "没有有效飞书映射"}`;
+      else if (order.state === "uncertain") blockReason = `同一发货单中的货号 ${order.offerId} 加购结果待核实`;
+      else if (order.state === "adding") blockReason = `同一发货单中的货号 ${order.offerId} 正在加购`;
+      else blockReason = `同一发货单中的货号 ${order.offerId} 当前不能加购`;
+    } else if (!actionable) {
+      blockReason = "该发货单所有商品均已标记已加购";
+    }
+    eligibility.set(postingNumber, { canAdd: blockReason === null, blockReason });
+  }
+
   return {
     ...scan,
     groups: scan.groups.map((group) => ({
       ...group,
-      orders: group.orders.map((order) => order.buyerPrefix !== buyerPrefix ? order : {
-        ...order,
-        approved,
-        selectedByDefault: approved && order.state === "pending" && order.riskLevel !== "blacklist",
+      orders: group.orders.map((order) => {
+        const posting = eligibility.get(order.postingNumber)!;
+        const riskAllowed = order.riskLevel !== "blacklist" && (order.riskLevel !== "review" || order.approved === true);
+        return {
+          ...order,
+          postingCanAdd: posting.canAdd,
+          postingBlockReason: posting.blockReason,
+          selectedByDefault: order.state === "pending" && riskAllowed && posting.canAdd,
+        };
       }),
     })),
   };
+}
+
+/** Applies an approval change to the visible snapshot without rescanning orders. */
+function updateScanApproval(scan: StockPrepScan, buyerPrefix: string, approved: boolean): StockPrepScan {
+  const updated = {
+    ...scan,
+    groups: scan.groups.map((group) => ({
+      ...group,
+      orders: group.orders.map((order) => order.buyerPrefix !== buyerPrefix ? order : { ...order, approved }),
+    })),
+  };
+  return recomputePostingEligibility(updated);
 }
 
 /** Describes buyer-prefix multi-order review and explicit blacklist matches. */
