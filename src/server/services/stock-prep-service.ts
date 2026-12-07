@@ -472,7 +472,11 @@ export class StockPrepService {
       ORDER BY pi.offer_id,p.posting_number`).all(storeId) as OrderRow[];
     const mappings = await this.readMappings(source);
     const mappingCounts = new Map<string, number>();
-    for (const mapping of mappings) mappingCounts.set(mapping.offerId, (mappingCounts.get(mapping.offerId) ?? 0) + 1);
+    const skuCounts = new Map<string, number>();
+    for (const mapping of mappings) {
+      mappingCounts.set(mapping.offerId, (mappingCounts.get(mapping.offerId) ?? 0) + 1);
+      if (mapping.skuId) skuCounts.set(mapping.skuId, (skuCounts.get(mapping.skuId) ?? 0) + 1);
+    }
     const mappingByOffer = new Map(mappings.map((mapping) => [mapping.offerId, mapping]));
     const orderTotals = new Map<string, number>();
     for (const row of rows) orderTotals.set(row.order_number, (orderTotals.get(row.order_number) ?? 0) + row.quantity);
@@ -514,7 +518,13 @@ export class StockPrepService {
     const groups = new Map<string, StockPrepGroupView>();
     for (const row of rows) {
       const mapping = mappingByOffer.get(row.offer_id);
-      const mappingError = !mapping ? "飞书未找到该货号" : mappingCounts.get(row.offer_id) !== 1 ? "飞书货号重复" : !valid1688Url(mapping.url) ? "1688 商品链接无效" : !/^\d+$/u.test(mapping.skuId) ? "1688 SKU ID 无效" : null;
+      // 飞书货号或 SKU 重复时整组拦截，避免错误映射被合并加购。
+      let mappingError: string | null = null;
+      if (!mapping) mappingError = "飞书未找到该货号";
+      else if (mappingCounts.get(row.offer_id) !== 1) mappingError = "飞书货号重复";
+      else if ((skuCounts.get(mapping.skuId) ?? 0) > 1) mappingError = "飞书 1688 SKU ID 重复";
+      else if (!valid1688Url(mapping.url)) mappingError = "1688 商品链接无效";
+      else if (!/^\d+$/u.test(mapping.skuId)) mappingError = "1688 SKU ID 无效";
       const validMapping = mapping && !mappingError ? mapping : null;
       const mapped = validMapping !== null;
       const orderState = row.state;

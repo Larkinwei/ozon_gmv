@@ -251,7 +251,7 @@ describe("StockPrepService", () => {
   });
 
   it("reads SKU mappings beyond the first 100 Feishu records", async () => {
-    const mappings = Array.from({ length: 120 }, (_, index) => [`UNUSED-${index}`, offerUrl, skuId] as unknown[]);
+    const mappings = Array.from({ length: 120 }, (_, index) => [`UNUSED-${index}`, offerUrl, String(7000000000000 + index)] as unknown[]);
     mappings.push(["UNMAPPED", offerUrl, skuId]);
     const { service } = fixture(mappings);
 
@@ -295,8 +295,8 @@ describe("StockPrepService", () => {
   it("filters orders and marks missing, duplicated or invalid mappings unmatched", async () => {
     const { service } = fixture([
       ["1645-2-XXL", `[${offerUrl}](${offerUrl})`, skuId],
-      ["DUPLICATE", "https://detail.1688.com/offer/747713283348.html", skuId],
-      ["DUPLICATE", "invalid", skuId],
+      ["DUPLICATE", "https://detail.1688.com/offer/747713283348.html", "6103279203998"],
+      ["DUPLICATE", "invalid", "6103279203998"],
       ["BAD-SKU", offerUrl, "not-an-id"],
     ]);
     const result = await service.scan(storeId);
@@ -502,19 +502,19 @@ describe("StockPrepService", () => {
     }
   });
 
-  it("consolidates multiple Ozon SKUs mapped to the same 1688 SKU and verifies one cart delta", async () => {
+  it("blocks every Feishu offer mapped to a duplicated 1688 SKU before opening the cart", async () => {
     const { service, metrics } = fixture([
       ["1645-2-XXL", `[${offerUrl}](${offerUrl})`, skuId],
       ["UNMAPPED", `[${offerUrl}](${offerUrl})`, skuId],
     ]);
     const scan = await service.scan(storeId);
-    const orders = scan.groups.flatMap((group) => group.orders).filter((order) => order.state === "pending");
-    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
-    const result = await waitForBatch(service, batch.id);
-    expect(result.status).toBe("completed");
-    expect(result.items).toEqual([expect.objectContaining({ status: "added", quantity: 4, cart_before: 2, cart_after: 6 })]);
-    expect(metrics.cartOpenCount()).toBe(2);
-    expect(metrics.addClickCount()).toBe(1);
+    const orders = scan.groups.flatMap((group) => group.orders);
+    expect(orders.filter((order) => ["1645-2-XXL", "UNMAPPED"].includes(order.offerId)))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ state: "unmatched", error: "飞书 1688 SKU ID 重复", selectedByDefault: false })]));
+    expect(orders.filter((order) => ["1645-2-XXL", "UNMAPPED"].includes(order.offerId)).every((order) => order.state === "unmatched" && !order.postingCanAdd)).toBe(true);
+    await expect(service.createBatch(storeId, [{ postingNumber: "10000001-part-1", offerId: "1645-2-XXL" }])).rejects.toThrow("飞书 1688 SKU ID 重复");
+    expect(metrics.cartOpenCount()).toBe(0);
+    expect(metrics.addClickCount()).toBe(0);
   });
 
   it("submits each SKU independently when the same product contains multiple target SKU IDs", async () => {
