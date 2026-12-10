@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createRequire } from "node:module";
@@ -8,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { AppConfig } from "../config";
 import { SettingsRepository } from "../db/settings-repository";
-import { buildCartQuantityReaderScript, StockPrepService } from "./stock-prep-service";
+import { buildCartQuantityReaderScript, buildStockPrepOfferReaderScript, StockPrepService } from "./stock-prep-service";
 
 const storeId = "5bb97f32-b358-4303-8163-d500a4bcdd54";
 const offerUrl = "https://detail.1688.com/offer/747713283348.html";
@@ -16,6 +17,7 @@ const skuId = "6103279203988";
 const missingSkuId = "9999999999999";
 const outOfStockSkuId = "8888888888888";
 const databases: BetterSqlite3.Database[] = [];
+const dataDirs: string[] = [];
 const require = createRequire(import.meta.url);
 const { JSDOM } = require("jsdom") as {
   JSDOM: new (html: string, options: { runScripts: "outside-only"; url: string }) => {
@@ -23,7 +25,23 @@ const { JSDOM } = require("jsdom") as {
   };
 };
 
-function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, skuId]] as unknown[][], behavior: "success" | "pre-click-failure" | "dropship-button-missing" | "uncertain" | "wrong-cart" | "grouped-fill-race" | "react-input-desync" = "success", autoApprove = true) {
+/** Runs the real page selector against a visible button with a promotional subtitle. */
+function runPromoButtonScript(script: string): string {
+  const dom = new JSDOM("<button>加采购车<span>12月15日每200-20</span></button>", { runScripts: "outside-only", url: offerUrl });
+  const button = dom.window.document.querySelector("button")!;
+  Object.defineProperties(button, {
+    innerText: { value: "加采购车\n12月15日每200-20" },
+    offsetWidth: { value: 100 },
+    scrollIntoView: { value: () => undefined },
+    getClientRects: { value: () => [{ width: 100, height: 30 }] },
+    getBoundingClientRect: { value: () => ({ width: 100, height: 30, top: 0, bottom: 30, left: 0, right: 100 }) },
+  });
+  const result = JSON.stringify(dom.window.eval(script));
+  dom.window.close();
+  return result;
+}
+
+function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, skuId]] as unknown[][], behavior: "success" | "pre-click-failure" | "dropship-button-missing" | "uncertain" | "wrong-cart" | "grouped-fill-race" | "react-input-desync" | "delayed-cart-row" | "unreadable-cart-row" | "unreadable-before" | "empty-cart-scroll" | "promo-button" | "seller-conflict" = "success", autoApprove = true, onOpen?: (url: string) => Promise<void>, paging?: "complete" | "stuck") {
   const database = new BetterSqlite3(":memory:");
   databases.push(database);
   database.exec(`
@@ -57,16 +75,21 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
     addPosting.run(id, storeId, postingNumber, postingNumber, mode, status, cancelled);
     addItem.run(id, offerId, "Test product", quantity);
   }
-  const appConfig = { ENCRYPTION_KEY: "a".repeat(64) } as AppConfig;
-  const cartQuantities = { wholesale: 2, dropship: 0 };
+  const dataDir = mkdtempSync(join(tmpdir(), "stock-prep-test-"));
+  dataDirs.push(dataDir);
+  const appConfig = { ENCRYPTION_KEY: "a".repeat(64), DATA_DIR: dataDir } as AppConfig;
+  const cartQuantities = { wholesale: behavior === "empty-cart-scroll" ? 0 : 2, dropship: 0 };
   const cartQuantitiesByKey = {
-    wholesale: new Map([[`747713283348\u0000${skuId}`, 2]]),
+    wholesale: new Map([[`747713283348\u0000${skuId}`, cartQuantities.wholesale]]),
     dropship: new Map<string, number>(),
   };
   let currentCart: "wholesale" | "dropship" = "wholesale";
   let cartOpenCount = 0;
   let detailOpenCount = 0;
   let addClickCount = 0;
+  let cartReadsAfterClick = 0;
+  let nextPageRequests = 0;
+  let cartPage = 1;
   let pendingQuantity = 0;
   let selectedSkuId = skuId;
   const pendingQuantities = new Map<string, number>();
@@ -83,7 +106,8 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
       const script = value;
       if (action === "eval" && script) expect(() => new Function(`return ${script};`)).not.toThrow();
       if (action === "open") {
-        if (value === "https://cart.1688.com/cart.htm") { cartOpenCount += 1; currentCart = "wholesale"; }
+        if (value) await onOpen?.(value);
+        if (value === "https://cart.1688.com/cart.htm") { cartOpenCount += 1; currentCart = "wholesale"; cartPage = 1; }
         if (value === "https://cart.1688.com/daixiao_cart.htm") currentCart = "dropship";
         if (value?.startsWith("https://detail.1688.com/offer/")) {
           detailOpenCount += 1;
@@ -92,20 +116,34 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
         return JSON.stringify({ url: value });
       }
       if (action === "eval" && script?.includes("const targets=")) {
-        expect(script).toContain("String(fields.skuId)===target.skuId");
+        if (addClickCount) cartReadsAfterClick += 1;
         expect(script).not.toContain("skuTitle");
         const serialized = script.match(/const targets=(\[.*?\]);/su)?.[1];
         const targets = serialized ? JSON.parse(serialized) as Array<{ key: string }> : [];
-        return JSON.stringify({ loaded: true, quantities: Object.fromEntries(targets.map((target) => [target.key, cartQuantitiesByKey[currentCart].get(target.key) ?? 0])) });
+        const quantities = Object.fromEntries(targets.map((target) => [target.key, cartQuantitiesByKey[currentCart].get(target.key) ?? 0]));
+        const hideRows = behavior === "unreadable-before" && addClickCount === 0
+          || addClickCount > 0 && currentCart === "wholesale" && (behavior === "unreadable-cart-row" || behavior === "delayed-cart-row" && cartReadsAfterClick <= 1);
+        const paged = paging !== undefined && currentCart === "wholesale";
+        const hasMore = paged && cartPage === 1;
+        const rowCount = paged ? cartPage : [...cartQuantitiesByKey[currentCart].values()].filter((quantity) => quantity > 0).length;
+        return JSON.stringify({ state: hideRows ? "incomplete" : hasMore ? "has_more" : "complete",
+          pageNo: paged ? cartPage : 1, totalSkuCount: paged ? 2 : rowCount, rowCount,
+          quantities: hideRows || hasMore ? {} : quantities });
       }
-      if (action === "eval" && script?.includes("const candidates=[document.scrollingElement")) return JSON.stringify({ moved: false, scrollers: 1 });
-      if (action === "eval" && script?.includes("return {reset:true}")) return JSON.stringify({ reset: true });
+      if (action === "eval" && script?.includes("root.scrollHeight")) {
+        expect(paging).toBeDefined();
+        expect(currentCart).toBe("wholesale");
+        nextPageRequests += 1;
+        if (paging === "complete") cartPage += 1;
+        return "true";
+      }
       if (action === "eval" && script?.includes("desiredSkuIds")) {
         const desired = script.match(/const desiredSkuIds=(\[[^;]+\]);/u)?.[1];
         const desiredSkuIds = desired ? JSON.parse(desired) as string[] : [skuId];
         return JSON.stringify({
           url: "https://detail.1688.com/offer/747713283348.html",
-          supplierName: "安丘市鑫达尔服装厂",
+          supplierNames: behavior === "seller-conflict" ? [] : ["安丘市鑫达尔服装厂", "鑫达尔服装厂"],
+          supplierConflict: behavior === "seller-conflict",
           skus: desiredSkuIds.flatMap((desiredSkuId, index) => desiredSkuId === missingSkuId ? [] : [{
             skuId: desiredSkuId,
             attributes: index === 0 ? ["蓝底叶子", "XXL"] : ["红底大花", "XL"],
@@ -156,7 +194,7 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
         addClickCount += 1;
         addActions.push("弹层加采购车");
         const mode = behavior === "wrong-cart" ? "wholesale" : "dropship";
-        if (behavior === "success" || behavior === "wrong-cart" || behavior === "grouped-fill-race" || behavior === "react-input-desync") {
+        if (behavior === "success" || behavior === "wrong-cart" || behavior === "grouped-fill-race" || behavior === "react-input-desync" || behavior === "delayed-cart-row" || behavior === "unreadable-cart-row") {
           for (const [pendingSkuId, quantity] of pendingQuantities) {
             const key = `747713283348\u0000${pendingSkuId}`;
             cartQuantitiesByKey[mode].set(key, (cartQuantitiesByKey[mode].get(key) ?? 0) + quantity);
@@ -183,12 +221,16 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
         });
       }
       if (action === "eval" && script?.includes("expectedColor")) return JSON.stringify({ url: "https://detail.1688.com/offer/747713283348.html", color: "蓝底叶子", size: "XXL", skuId, inputIndex: 3 });
-      if (action === "eval" && script?.includes("button.scrollIntoView")) return JSON.stringify({ buttonCount: 1, visible: true });
+      if (action === "eval" && script?.includes("button.scrollIntoView")) {
+        if (behavior === "promo-button") return runPromoButtonScript(script);
+        return JSON.stringify({ buttonCount: 1, visible: true });
+      }
       if (action === "eval" && !args.includes("--frame") && script?.includes("buttons[0].click()") && script.includes("加采购车")) {
+        if (behavior === "promo-button" && !JSON.parse(runPromoButtonScript(script)).clicked) return JSON.stringify({ clicked: false, count: 0 });
         addClickCount += 1;
         addActions.push("加采购车");
         const mode = behavior === "wrong-cart" ? "dropship" : "wholesale";
-        if (behavior === "success" || behavior === "wrong-cart" || behavior === "grouped-fill-race" || behavior === "react-input-desync") {
+        if (behavior === "success" || behavior === "wrong-cart" || behavior === "grouped-fill-race" || behavior === "react-input-desync" || behavior === "delayed-cart-row" || behavior === "unreadable-cart-row" || behavior === "empty-cart-scroll" || behavior === "promo-button") {
           for (const [pendingSkuId, quantity] of pendingQuantities) {
             const key = `747713283348\u0000${pendingSkuId}`;
             cartQuantitiesByKey[mode].set(key, (cartQuantitiesByKey[mode].get(key) ?? 0) + quantity);
@@ -216,10 +258,10 @@ function fixture(mappingRows = [["1645-2-XXL", `[${offerUrl}](${offerUrl})`, sku
     },
   });
   if (autoApprove) service.approveRiskOrder(storeId, "10000002");
-  return { database, service, metrics: { cartOpenCount: () => cartOpenCount, detailOpenCount: () => detailOpenCount, addClickCount: () => addClickCount, selectedModes, addActions, cartQuantities } };
+  return { database, service, metrics: { cartOpenCount: () => cartOpenCount, nextPageRequests: () => nextPageRequests, detailOpenCount: () => detailOpenCount, addClickCount: () => addClickCount, selectedModes, addActions, cartQuantities } };
 }
 
-afterEach(() => { for (const database of databases.splice(0)) database.close(); });
+afterEach(() => { for (const database of databases.splice(0)) database.close(); for (const directory of dataDirs.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
 async function waitForBatch(service: StockPrepService, id: string): Promise<Record<string, unknown>> {
   for (let attempt = 0; attempt < 250; attempt += 1) {
@@ -230,23 +272,129 @@ async function waitForBatch(service: StockPrepService, id: string): Promise<Reco
   throw new Error("batch did not finish");
 }
 
+const cartLayouts = [
+  { layout: "V2", html: '<div data-cart-v2-main-panel></div>', anchor: "[data-cart-v2-main-panel]" },
+  { layout: "现货／分销", html: '<div class="cart--container--test"><div class="header-bar--container--test"></div></div>', anchor: "[class*=header-bar--container]" },
+];
+
 describe("StockPrepService", () => {
   it.each([
-    { layout: "legacy", dropship: false, tab: "批发", quantity: 2 },
-    { layout: "legacy", dropship: true, tab: "代发", quantity: 3 },
-    { layout: "modern", dropship: false, tab: "现货(4)", quantity: 4 },
-    { layout: "modern", dropship: true, tab: "分销(5)", quantity: 5 },
-  ])("reads $layout $tab cart quantities by offer ID and SKU ID", ({ layout, dropship, tab, quantity }) => {
-    const item = layout === "legacy"
-      ? `<div id="cartV2Header"></div><div class="groupRoot-test"><a href="${offerUrl}"></a><div class="item--container-test"><div class="quantityWrapper-test"><input value="${quantity}"></div><span class="fiber-anchor"></span></div></div>`
-      : `<div class="cart--container-test"><div class="header-bar--container-test"></div><div role="tab" aria-selected="true">${tab}</div><div class="item--container--test"><div class="numberPicker-test"><input value="${quantity}"></div><span class="fiber-anchor"></span></div></div>`;
-    const path = dropship ? "daixiao_cart.htm" : "cart.htm";
-    const dom = new JSDOM(item, { runScripts: "outside-only", url: `https://cart.1688.com/${path}` });
-    const anchor = dom.window.document.querySelector(".fiber-anchor") as HTMLElement & Record<string, unknown>;
-    anchor.__reactFiber$test = { memoizedProps: { fields: { offerId: "747713283348", skuId, quantity } }, return: null };
+    { name: "same seller with an authenticated display name", sellerId: 123, memberId: "member-A", authName: "服饰厂(个体工商户)", offerId: 747713283348, names: ["服饰厂(个体工商户)", "服饰厂"], conflict: false },
+    { name: "unrelated shop display name", sellerId: 123, memberId: "member-A", authName: "另一家店", offerId: 747713283348, names: ["服饰厂(个体工商户)"], conflict: false },
+    { name: "conflicting seller user ID", sellerId: 456, memberId: "member-A", authName: "服饰厂(个体工商户)", offerId: 747713283348, names: [], conflict: true },
+    { name: "conflicting seller member ID", sellerId: 123, memberId: "member-B", authName: "服饰厂(个体工商户)", offerId: 747713283348, names: [], conflict: true },
+    { name: "different offer in the page data", sellerId: 123, memberId: "member-A", authName: "服饰厂(个体工商户)", offerId: 9876, names: [], conflict: false },
+  ])("uses only IDs bound to the current offer: $name", ({ sellerId, memberId, authName, offerId, names, conflict }) => {
+    const context = { result: {
+      data: {
+        Root: { fields: { dataJson: {
+          offerBaseInfo: { offerId, sellerUserId: "123", sellerMemberId: "member-A" },
+          tempModel: { offerId, sellerUserId: 123, sellerMemberId: "member-A", companyName: "服饰厂(个体工商户)" },
+        } } },
+        productTitle: { fields: { shopInfo: { authCompanyName: authName, companyName: "服饰厂" } } },
+        unrelated: { offerId: 9876, companyName: "推荐商家" },
+      },
+      global: { globalData: { model: { sellerModel: { userId: sellerId, memberId, companyName: "服饰厂(个体工商户)" } } } },
+    } };
+    const dom = new JSDOM(`<script>window.context = ${JSON.stringify(context)};</script>`, { runScripts: "outside-only", url: offerUrl });
+    try {
+      dom.window.eval(`window.context = ${JSON.stringify(context)};`);
+      expect(dom.window.eval(buildStockPrepOfferReaderScript("747713283348", []))).toMatchObject({ supplierNames: names, supplierConflict: conflict });
+    } finally { dom.window.close(); }
+  });
 
-    const result = dom.window.eval(buildCartQuantityReaderScript([{ key: "target", productId: "747713283348", skuId }], dropship)) as { loaded: boolean; quantities: Record<string, number> };
-    expect(result).toEqual({ loaded: true, quantities: { target: quantity } });
+  it("reads a complete nonempty cart without DOM rows and proves an opposite-cart SKU is absent", () => {
+    const dom = new JSDOM('<div id="cartV2Header"><div data-cart-v2-main-panel></div></div>',
+      { runScripts: "outside-only", url: "https://cart.1688.com/cart.htm" });
+    const panel = dom.window.document.querySelector("[data-cart-v2-main-panel]") as HTMLElement & Record<string, unknown>;
+    panel.__reactFiber$test = { memoizedProps: {
+      type: "root", status: "normal", fields: {
+        purchaseType: "main_purchase_type", totalSkuCount: 1, cartSkuData: { totalSkuCount: 1, validSkuCount: 1 },
+        pageMeta: { pageNo: 1, isEndPage: true, cartTotalSkuCount: 1 },
+        validSkuCargos: [{ cartId: "1", offerId: "747713283348", skuId, quantity: 5 }], invalidSkuCargos: [],
+      },
+    }, return: null };
+    try {
+      expect(dom.window.eval(buildCartQuantityReaderScript([
+        { key: "present", productId: "747713283348", skuId },
+        { key: "opposite-cart", productId: "747713283348", skuId: missingSkuId },
+      ], false))).toMatchObject({ state: "complete", quantities: { present: 5, "opposite-cart": 0 } });
+    } finally { dom.window.close(); }
+  });
+
+  it.each(cartLayouts)("$layout does not treat first-page absence as zero and reads cumulative rows on the last page", ({ html, anchor }) => {
+    const dom = new JSDOM(html, { runScripts: "outside-only", url: "https://cart.1688.com/cart.htm" });
+    const panel = dom.window.document.querySelector(anchor) as HTMLElement & Record<string, unknown>;
+    const fields = {
+      purchaseType: "main_purchase_type", totalSkuCount: 1, cartSkuData: { totalSkuCount: 1, validSkuCount: 1 },
+      pageMeta: { pageNo: 1, isEndPage: false, cartTotalSkuCount: 2 },
+      validSkuCargos: [{ cartId: "1", offerId: "747713283348", skuId, quantity: 5 }], invalidSkuCargos: [],
+    };
+    panel.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: { type: "root", status: "normal", fields }, return: null } };
+    const script = buildCartQuantityReaderScript([
+      { key: "page-2", productId: "747713283348", skuId: missingSkuId },
+      { key: "absent", productId: "747713283348", skuId: outOfStockSkuId },
+    ], false);
+    try {
+      expect(dom.window.eval(script)).toMatchObject({ state: "has_more", pageNo: 1, totalSkuCount: 2, quantities: {} });
+      fields.pageMeta = { pageNo: 2, isEndPage: true, cartTotalSkuCount: 2 };
+      expect(dom.window.eval(script)).toMatchObject({ state: "incomplete", quantities: {} });
+      fields.validSkuCargos.push({ cartId: "2", offerId: "747713283348", skuId: missingSkuId, quantity: 3 });
+      expect(dom.window.eval(script)).toMatchObject({ state: "complete", pageNo: 2, quantities: { "page-2": 3, absent: 0 } });
+    } finally { dom.window.close(); }
+  });
+
+  it("reports each submitted SKU before the final batch verification begins", async () => {
+    let resume!: () => void;
+    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    let detailOpens = 0;
+    const { service, metrics } = fixture([
+      ["1645-2-XXL", offerUrl, skuId], ["UNMAPPED", offerUrl, "7000000000001"],
+    ], "success", true, async (url) => {
+      if (url.startsWith("https://detail.1688.com/") && ++detailOpens === 2) await blocked;
+    });
+    let batchId: string | undefined;
+    try {
+      const orders = (await service.scan(storeId)).groups.filter((group) => ["1645-2-XXL", "UNMAPPED"].includes(group.offerId)).flatMap((group) => group.orders);
+      const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+      batchId = batch.id;
+      for (let attempt = 0; attempt < 100 && detailOpens < 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(metrics.addClickCount()).toBe(1);
+      expect(service.getBatch(batch.id)).toMatchObject({ completed_count: 0, progress: { phase: "adding", submittedCount: 1, processedCount: 1 } });
+      resume();
+      expect((await waitForBatch(service, batch.id)).status).toBe("completed");
+    } finally { resume(); if (batchId) await waitForBatch(service, batchId); }
+  });
+
+  describe.each(cartLayouts)("$layout cart model", ({ html, anchor }) => {
+    it.each([
+      { name: "wholesale, arbitrary text", dropship: false, status: "normal", purchaseType: "main_purchase_type", total: 0, list: [], empty: true },
+      { name: "dropship, arbitrary text", dropship: true, status: "normal", purchaseType: "consign_purchase_type", total: 0, list: [], empty: true },
+      { name: "still loading", dropship: false, status: "loading", purchaseType: "main_purchase_type", total: 0, list: [], empty: false },
+      { name: "wrong cart mode", dropship: false, status: "normal", purchaseType: "consign_purchase_type", total: 0, list: [], empty: false },
+      { name: "nonempty count with unrendered rows", dropship: false, status: "normal", purchaseType: "main_purchase_type", total: 1, list: [], empty: false },
+      { name: "conflicting count and list", dropship: false, status: "normal", purchaseType: "main_purchase_type", total: 0, list: [{}], empty: false },
+      { name: "missing count", dropship: false, status: "normal", purchaseType: "main_purchase_type", total: undefined, list: [], empty: false },
+    ])("uses cart root data rather than localized text: $name", ({ dropship, status, purchaseType, total, list, empty }) => {
+      const path = dropship ? "daixiao_cart.htm" : "cart.htm";
+      const dom = new JSDOM(html + '<div class="empty--container">任意提示 / Any message</div>',
+        { runScripts: "outside-only", url: `https://cart.1688.com/${path}` });
+      const panel = dom.window.document.querySelector(anchor) as HTMLElement & Record<string, unknown>;
+      panel.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: {
+        type: "root", status, fields: { purchaseType, totalSkuCount: total, cartSkuData: { totalSkuCount: total, validSkuCount: total }, validSkuCargos: list, invalidSkuCargos: [] },
+      }, return: null } };
+      const result = dom.window.eval(buildCartQuantityReaderScript([{ key: "target", productId: "747713283348", skuId }], dropship)) as { state: string; quantities: Record<string, number> };
+      expect(result.state === "complete").toBe(empty);
+      expect(result.quantities.target).toBe(empty ? 0 : undefined);
+      dom.window.close();
+    });
+  });
+
+  it("does not trust empty text or a zero filter without cart root data", () => {
+    const dom = new JSDOM('<div class="cart-v2--container"><div id="cartV2Header"></div><span class="view-filter--tabContent"><span>全部 </span><span class="view-filter--count">0</span></span></div>',
+      { runScripts: "outside-only", url: "https://cart.1688.com/cart.htm" });
+    const result = dom.window.eval(buildCartQuantityReaderScript([{ key: "target", productId: "747713283348", skuId }], false));
+    expect(result).toMatchObject({ state: "not_ready", quantities: {} });
     dom.window.close();
   });
 
@@ -442,13 +590,13 @@ describe("StockPrepService", () => {
     expect(database.prepare("SELECT COUNT(*) AS count FROM stock_prep_order_states WHERE state='pending'").get()).toMatchObject({ count: 2 });
   });
 
-  it("adds allowlisted supplier SKUs through the spec dialog and verifies both carts", async () => {
+  it("adds a SKU through the spec dialog when its verified supplier alias is allowlisted", async () => {
     const { database, service, metrics } = fixture();
     expect(service.saveDropshipSupplierNames(["安丘市鑫达尔服装厂"])).toEqual(["安丘市鑫达尔服装厂"]);
     expect(service.getDropshipSuppliers()).toEqual(["安丘市鑫达尔服装厂"]);
-    const invalid = service.saveDropshipSupplierNames(["安丘市鑫达尔服装厂"]);
-    expect(invalid).toHaveLength(1);
-    expect(database.prepare("SELECT value FROM app_settings WHERE key='stock-prep.dropship-suppliers'").get()).toMatchObject({ value: JSON.stringify(invalid) });
+    const allowed = service.saveDropshipSupplierNames(["鑫达尔服装厂"]);
+    expect(allowed).toEqual(["鑫达尔服装厂"]);
+    expect(database.prepare("SELECT value FROM app_settings WHERE key='stock-prep.dropship-suppliers'").get()).toMatchObject({ value: JSON.stringify(allowed) });
     const scan = await service.scan(storeId);
     const orders = scan.groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
     const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
@@ -460,6 +608,15 @@ describe("StockPrepService", () => {
     expect(result.items).toEqual([expect.objectContaining({ status: "added", quantity: 3, cart_before: 0, cart_after: 3, supplier_name: "安丘市鑫达尔服装厂", cart_mode: "dropship" })]);
   });
 
+  it("blocks an offer with conflicting seller identities before any add click", async () => {
+    const { service, metrics } = fixture(undefined, "seller-conflict");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.items).toEqual([expect.objectContaining({ status: "failed", error: expect.stringContaining("卖家身份冲突"), cart_mode: null })]);
+    expect(metrics.addClickCount()).toBe(0);
+  });
+
   it("marks the batch uncertain if a dropship add increases the wholesale cart", async () => {
     const { database, service, metrics } = fixture(undefined, "wrong-cart");
     service.saveDropshipSupplierNames(["安丘市鑫达尔服装厂"]);
@@ -469,10 +626,12 @@ describe("StockPrepService", () => {
     const result = await waitForBatch(service, batch.id);
     expect(result.status).toBe("completed_with_errors");
     expect(metrics.cartQuantities).toEqual({ wholesale: 5, dropship: 0 });
+    expect(metrics.addClickCount()).toBe(1);
     expect((result.items as Array<{ status: string; error: string }>)[0]).toMatchObject({
       status: "uncertain",
-      error: expect.stringContaining("另一购物车从 2 变为 5"),
+      error: expect.stringContaining("另一购物车数量发生变化"),
     });
+    expect(service.readBatchDiagnostics(batch.id)).toContain('"reason":"另一购物车数量发生变化"');
     expect(database.prepare("SELECT COUNT(*) AS count FROM stock_prep_order_states WHERE state='uncertain'").get()).toMatchObject({ count: 2 });
   });
 
@@ -550,6 +709,79 @@ describe("StockPrepService", () => {
     expect(result.status).toBe("completed");
     expect(result.items).toEqual([expect.objectContaining({ status: "added", quantity: 3, cart_before: 2, cart_after: 5 })]);
     expect(metrics.addClickCount()).toBe(1);
+  });
+
+  it("waits for a delayed cart row and records a downloadable batch trace", async () => {
+    const { service, metrics } = fixture(undefined, "delayed-cart-row");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.status).toBe("completed");
+    expect(metrics.addClickCount()).toBe(1);
+    const trace = service.readBatchDiagnostics(batch.id)!;
+    expect(trace).toContain('"phase":"after"');
+    expect(trace).toContain('"status":"added"');
+    expect(trace).not.toContain("cookie");
+    expect(service.listRecentBatches(storeId)[0]?.id).toBe(batch.id);
+  });
+
+  it("confirms an initially empty cart without scrolling", async () => {
+    const { service, metrics } = fixture(undefined, "empty-cart-scroll");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.status).toBe("completed");
+    expect(result.items).toEqual([expect.objectContaining({ status: "added", cart_before: 0, cart_after: 3 })]);
+    expect(metrics.addClickCount()).toBe(1);
+    expect(metrics.cartOpenCount()).toBe(2);
+    expect(metrics.nextPageRequests()).toBe(0);
+  });
+
+  it("finds a visible add button when a promotion is appended to its label", async () => {
+    const { service, metrics } = fixture(undefined, "promo-button");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.status).toBe("completed");
+    expect(result.items).toEqual([expect.objectContaining({ status: "added" })]);
+    expect(metrics.addClickCount()).toBe(1);
+  });
+
+  it("never clicks add when the pre-click cart baseline remains unreadable", async () => {
+    const { service, metrics } = fixture(undefined, "unreadable-before");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.items).toEqual([expect.objectContaining({ status: "failed", error: expect.stringContaining("加购前购物车数量未能确认") })]);
+    expect(metrics.addClickCount()).toBe(0);
+    expect(service.readBatchDiagnostics(batch.id)).toContain('"endReason":"incomplete"');
+  });
+
+  it("keeps unreadable cart rows uncertain without clicking add again", async () => {
+    const { service, metrics } = fixture(undefined, "unreadable-cart-row");
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.items).toEqual([expect.objectContaining({ status: "uncertain", error: expect.stringContaining("未读到") })]);
+    expect(metrics.addClickCount()).toBe(1);
+    expect(service.readBatchDiagnostics(batch.id)).toContain('"phase":"retry_1","mode":"wholesale"');
+    expect(service.readBatchDiagnostics(batch.id)).not.toContain('"phase":"retry_1","mode":"dropship"');
+  });
+
+  it.each(["complete", "stuck"] as const)("handles %s pagination when checking cart quantities", async (paging) => {
+    const { service, metrics } = fixture(undefined, "success", true, undefined, paging);
+    const orders = (await service.scan(storeId)).groups.find((group) => group.offerId === "1645-2-XXL")!.orders;
+    const batch = await service.createBatch(storeId, orders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    if (paging === "complete") {
+      expect(result.items).toEqual([expect.objectContaining({ status: "added", cart_before: 2, cart_after: 5 })]);
+      expect(metrics.addClickCount()).toBe(1);
+      expect(metrics.nextPageRequests()).toBe(2);
+    } else {
+      expect(result.items).toEqual([expect.objectContaining({ status: "failed", error: expect.stringContaining("加购前购物车数量未能确认") })]);
+      expect(metrics.addClickCount()).toBe(0);
+      expect(metrics.nextPageRequests()).toBe(1);
+    }
   });
 
   it("keeps valid SKUs addable when another SKU is missing or out of stock", async () => {

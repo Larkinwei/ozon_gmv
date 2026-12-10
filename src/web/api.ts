@@ -92,6 +92,7 @@ import type {
   PricingScenarioView,
   InventoryLowStockAlert,
 } from "../shared/contracts";
+import type { StockPrepBatchProgress } from "../shared/stock-prep-contracts";
 import {
   createDemoFinanceExceptions,
   createDemoFinanceOrderPage,
@@ -280,7 +281,7 @@ export interface StockPrepOrderKey { postingNumber: string; offerId: string }
 export interface StockPrepOrder { postingNumber: string; orderNumber?: string; buyerPrefix?: string | null; offerId: string; productName: string; imageUrl: string | null; quantity: number; orderQuantity?: number; currentOrderCount?: number; currentOrderIndex?: number | null; shipmentDeadlineAt?: number | null; buyerHistory?: { syncState: "queued" | "running" | "complete" | "failed" | "not_started"; syncError: string | null; ordersInYear: number; deliveredOrders: number; cancelledOrders: number; refusalOrders: number; returnCount: number; returnedPieces: number; latestOutcome: string | null; latestAt: number | null; orderSequenceByPostingNumber: Record<string, number>; recentOrders: Array<{ postingNumber: string; status: string; orderAt: number; cancellationInitiator: string | null; cancellationType: string | null; returns: Array<{ type: string; reason: string | null; status: string | null; quantity: number }> }> }; riskLevel?: "none" | "review" | "blacklist"; blacklistStatus?: string | null; approved?: boolean; state: string; error: string | null; selectedByDefault: boolean; postingSkuCount?: number; postingPieceCount?: number; postingCanAdd?: boolean; postingBlockReason?: string | null; completionMethod?: "automatic" | "manual_mapped" | "manual_unmapped" | null | undefined; completionNote?: string | null | undefined }
 export interface StockPrepGroup { offerUrl: string | null; offerId: string; skuId: string | null; imageUrl: string | null; status: string; quantity: number; error: string | null; orders: StockPrepOrder[] }
 export interface StockPrepScan { storeId: string; groups: StockPrepGroup[]; buyerHistorySync?: Record<string, unknown> | null; lastOrderSyncAt?: number | null }
-export interface StockPrepBatch { id: string; status: string; total_count: number; completed_count: number; items: Array<{ id: string; offer_id: string; sku_id: string; quantity: number; status: string; error: string | null; order_keys_json?: string; cart_before?: number | null; cart_after?: number | null; supplier_name?: string | null; cart_mode?: "wholesale" | "dropship" | null }> }
+export interface StockPrepBatch { id: string; status: string; total_count: number; completed_count: number; progress: StockPrepBatchProgress | null; items: Array<{ id: string; offer_id: string; sku_id: string; quantity: number; status: string; error: string | null; order_keys_json?: string; cart_before?: number | null; cart_after?: number | null; supplier_name?: string | null; cart_mode?: "wholesale" | "dropship" | null }> }
 export interface StockPrepConnection { platform: string; feishu: { connected: boolean; profile: string | null; userName: string | null; message: string; appIdConfigured: boolean; appSecretConfigured: boolean; authorization: { state: string; url?: string; qrCode?: string; message?: string } | null }; configuredStoreCount: number; browserBridge: { ready: boolean; message: string }; dropshipSuppliers: string[] }
 export interface StockPrepBlacklistEntry { id: string; buyerPrefix: string | null; status: "candidate" | "active" | "inactive"; source: string; reason_code: string; summary: string | null; evidenceOrders: string[]; rule_version: string | null; notes: string | null; created_at_ms: number; updated_at_ms: number }
 export interface StockPrepAgentApiDocs {
@@ -329,6 +330,23 @@ export async function createStockPrepBatch(storeId: string, keys: StockPrepOrder
 
 export async function fetchStockPrepBatch(id: string): Promise<StockPrepBatch> {
   return apiFetch(`/api/stock-prep/batches/${encodeURIComponent(id)}`);
+}
+
+/** Lists recent procurement batches for diagnostic retrieval. */
+export async function fetchRecentStockPrepBatches(storeId: string): Promise<{ batches: Array<{ id: string; status: string; created_at_ms: number }> }> {
+  return apiFetch(`/api/stock-prep/stores/${encodeURIComponent(storeId)}/batches`);
+}
+
+/** Downloads a batch's local, redacted diagnostic trace. */
+export async function downloadStockPrepDiagnostics(id: string): Promise<void> {
+  const response = await fetch(`/api/stock-prep/batches/${encodeURIComponent(id)}/diagnostics`, { credentials: "same-origin" });
+  if (!response.ok) throw new Error(response.status === 404 ? "该批次诊断日志不存在或已过期" : "诊断日志下载失败");
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `stock-prep-${id}.ndjson`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function resetStockPrepOrders(storeId: string, keys: StockPrepOrderKey[]): Promise<{ resetCount: number }> {

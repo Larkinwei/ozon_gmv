@@ -51,6 +51,29 @@ function renderPage(): void {
 }
 
 describe("StockPrepPage", () => {
+  it("polls submission progress without presenting submitted SKUs as verified purchases", async () => {
+    vi.mocked(api.fetchStores).mockResolvedValue([{ id: "store-1", name: "YOGOLD", platform: "ozon", enabled: true } as StoreView]);
+    vi.mocked(api.fetchStockPrepConnection).mockResolvedValue({ platform: "darwin", feishu: { connected: true, profile: "ozon-team-wiki", userName: "刘建伟", message: "ok", appIdConfigured: false, appSecretConfigured: false, authorization: null }, configuredStoreCount: 1, browserBridge: { ready: true, message: "connected" }, dropshipSuppliers: [] });
+    const batch: api.StockPrepBatch = { id: "batch-1", status: "running", total_count: 2, completed_count: 0, items: [], progress: {
+      phase: "adding", detail: "正在逐个提交加购，提交后统一复核", submittedCount: 1, processedCount: 1, currentItem: { offerId: "SKU-B", skuId: "1688-B" },
+    } };
+    vi.mocked(api.fetchStockPrepState).mockResolvedValue({ source: { url: "https://feishu/base" }, latestBatch: batch, connection: {} as api.StockPrepConnection, lastOrderSyncAt: null });
+    vi.mocked(api.scanStockPrep).mockResolvedValue({ storeId: "store-1", groups: [] });
+    vi.mocked(api.fetchStockPrepBatch).mockResolvedValueOnce(batch).mockResolvedValue({ ...batch, progress: {
+      phase: "verifying", detail: "加购后复核：正在读取批发车", submittedCount: 2, processedCount: 2, currentItem: null,
+    } });
+    renderPage();
+    const section = await screen.findByRole("region", { name: "加购进度" });
+    expect(within(section).getByText("已处理 1/2 个 SKU 组")).toBeInTheDocument();
+    expect(within(section).getByRole("progressbar", { name: "SKU 提交进度" })).toHaveAttribute("value", "1");
+    expect(within(section).getByText(/最终结果已判定 0\/2/)).toBeInTheDocument();
+    expect(within(section).getByText(/当前商品：SKU-B/)).toBeInTheDocument();
+    await waitFor(() => expect(within(section).getByText("已处理 2/2 个 SKU 组")).toBeInTheDocument(), { timeout: 2500 });
+    expect(within(section).getByText(/加购后复核：正在读取批发车/)).toBeInTheDocument();
+    expect(within(section).queryByText(/当前商品/)).not.toBeInTheDocument();
+    expect(within(section).getByText(/最终结果已判定 0\/2/)).toBeInTheDocument();
+  });
+
   it("prioritizes and automatically selects fully added awaiting-packaging postings", async () => {
     vi.mocked(api.fetchStores).mockResolvedValue([{ id: "store-1", name: "YOGOLD", platform: "ozon", enabled: true } as StoreView]);
     vi.mocked(api.fetchUpdateStatus).mockResolvedValue({ state: "up-to-date" } as UpdateView);

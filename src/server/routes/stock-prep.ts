@@ -185,6 +185,22 @@ export function registerStockPrepRoutes(app: FastifyInstance, service: StockPrep
     return batch ?? reply.code(404).send({ error: "BATCH_NOT_FOUND", message: "加购批次不存在" });
   });
 
+  app.get("/api/stock-prep/stores/:storeId/batches", { preHandler: requireSession }, async (request, reply) => {
+    const { storeId } = storeParams.parse(request.params);
+    const store = await stores.findById(storeId);
+    if (!store || store.platform !== "ozon") return reply.code(404).send({ error: "STORE_NOT_AVAILABLE" });
+    return { batches: service.listRecentBatches(storeId) };
+  });
+
+  app.get("/api/stock-prep/batches/:id/diagnostics", { preHandler: requireSession }, async (request, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    if (!service.getBatch(id)) return reply.code(404).send({ error: "BATCH_NOT_FOUND" });
+    const diagnostics = service.readBatchDiagnostics(id);
+    if (diagnostics === null) return reply.code(404).send({ error: "DIAGNOSTICS_NOT_FOUND" });
+    return reply.header("Content-Type", "application/x-ndjson; charset=utf-8")
+      .header("Content-Disposition", `attachment; filename="stock-prep-${id}.ndjson"`).send(diagnostics);
+  });
+
   app.post("/api/stock-prep/stores/:storeId/reset", { preHandler: requireSession }, async (request) => {
     const { storeId } = storeParams.parse(request.params);
     return { resetCount: service.resetOrders(storeId, orderKeys.parse(request.body).keys) };

@@ -1,12 +1,14 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import QRCode from "qrcode";
 
 import type { AppDatabase } from "../db/database";
 import type { SettingsRepository } from "../db/settings-repository";
 import type { AppConfig } from "../config";
+import type { StockPrepBatchProgress } from "../../shared/stock-prep-contracts";
 import { decryptSecret, encryptSecret } from "../security/encryption";
 import { runOpenCli, defaultOpenCliPath } from "./opencli-runtime";
 
@@ -92,12 +94,18 @@ interface PreparedSkuGroup {
   clickStarted: boolean;
 }
 
-interface CartMinimum {
-  mode: "wholesale" | "dropship";
-  quantity: number;
-}
+const CART_MODES = ["wholesale", "dropship"] as const;
+type CartMode = (typeof CART_MODES)[number];
+type CartQuantities = Record<string, number | null>;
+type CartSnapshots = Record<CartMode, CartQuantities | null>;
 
-type CartModeQuantities = { wholesale: number; dropship: number };
+interface CartReaderResult {
+  state: "not_ready" | "incomplete" | "has_more" | "complete";
+  pageNo: number | null;
+  totalSkuCount: number | null;
+  rowCount: number;
+  quantities: CartQuantities;
+}
 
 interface BrowserFrame {
   index: number;
@@ -137,6 +145,16 @@ const PROFILE_KEY = "stock-prep.feishu.profile";
 const DROPSHIP_SUPPLIERS_KEY = "stock-prep.dropship-suppliers";
 const ORDER_SYNC_CACHE_KEY_PREFIX = "stock-prep.order-sync-at.";
 const ORDER_SYNC_CACHE_TTL_MS = 60 * 60 * 1000;
+const DIAGNOSTIC_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const DIAGNOSTIC_MAX_BYTES = 2 * 1024 * 1024;
+const CART_READ_TIMEOUT_MS = 30_000;
+const CART_READ_STALLED_POLLS = 4;
+const REQUEST_NEXT_CART_PAGE = `(() => {
+  const root = document.documentElement;
+  window.scrollTo({ top: root.scrollHeight, behavior: "instant" });
+  window.dispatchEvent(new Event("scroll"));
+  return true;
+})()`;
 const require = createRequire(import.meta.url);
 
 function buyerPrefixFromPostingNumber(postingNumber: string): string | null {
@@ -194,59 +212,121 @@ function extractOfferId(value: string): string | null {
   try { return new URL(value).pathname.match(/^\/offer\/(\d+)\.html$/u)?.[1] ?? null; } catch { return null; }
 }
 
-/** Builds the page-context reader shared by the legacy and current 1688 cart layouts. */
+/** Builds the read-only product and seller probe executed by OpenCLI. */
+export function buildStockPrepOfferReaderScript(productId: string, skuIds: string[]): string {
+  return String.raw`(() => {
+    const desiredSkuIds=${JSON.stringify(skuIds)};
+    const decode=(value)=>{const node=document.createElement('textarea');node.innerHTML=String(value??'');return node.value.trim()};
+    const scripts=[...document.scripts].map((node)=>node.textContent||'').join('\n');
+    const matches=scripts.match(/\{[^{}]*"skuId"\s*:\s*"?\d+"?[^{}]*\}/g)||[];
+    const records=matches.map((text)=>{try{return JSON.parse(text)}catch{return null}}).filter(Boolean);
+    const skus=desiredSkuIds.flatMap((desiredSkuId)=>{
+      const sku=records.find((value)=>String(value.skuId)===desiredSkuId);
+      if(!sku)return [];
+      const explicit=[sku.sku1,sku.sku2].map(decode).filter(Boolean);
+      const specAttrs=decode(sku.specAttrs).split(/\s*>\s*/u).map((value)=>value.trim()).filter(Boolean);
+      const available=sku.canBookCount;
+      const availableQuantity=available==null||available===''||!Number.isFinite(Number(available))?null:Number(available);
+      return [{skuId:String(sku.skuId),attributes:explicit.length>=2?explicit:specAttrs,availableQuantity}];
+    });
+    // Only use the seller identity explicitly attached to this offer's page data.
+    const context=window.context?.result;
+    const offer=context?.data?.Root?.fields?.dataJson;
+    const base=offer?.offerBaseInfo;
+    const result={url:location.href,supplierNames:[],supplierConflict:false,skus};
+    if(String(base?.offerId)!==${JSON.stringify(productId)})return result;
+
+    const id=(value)=>typeof value==='string'?value.trim():Number.isSafeInteger(value)&&value>0?String(value):'';
+    const name=(value)=>typeof value==='string'?value.trim():'';
+    const bound={userId:id(base.sellerUserId),memberId:id(base.sellerMemberId)};
+    if(!bound.userId&&!bound.memberId)return result;
+
+    const seller=context.global?.globalData?.model?.sellerModel;
+    const quoted=offer.tempModel;
+    const candidates=[{userId:id(seller?.userId),memberId:id(seller?.memberId),name:name(seller?.companyName)}];
+    if(String(quoted?.offerId)===${JSON.stringify(productId)}){
+      candidates.push({userId:id(quoted.sellerUserId),memberId:id(quoted.sellerMemberId),name:name(quoted.companyName)});
+    }
+    const ids=['userId','memberId'];
+    if(ids.some(key=>new Set([bound,...candidates].map(source=>source[key]).filter(Boolean)).size>1)){
+      return {...result,supplierConflict:true};
+    }
+    const names=new Set(candidates.filter(source=>source.name&&ids.some(key=>bound[key]&&bound[key]===source[key])).map(source=>source.name));
+    const shop=context.data?.productTitle?.fields?.shopInfo;
+    const displayName=name(shop?.companyName);
+    // A display alias is usable only when the same shop card declares a verified legal name.
+    if(displayName&&names.has(name(shop?.authCompanyName)))names.add(displayName);
+    return {...result,supplierNames:[...names]};
+  })()`;
+}
+
+/** Reads one authoritative cart snapshot; missing SKUs are zero only in a complete list. */
 export function buildCartQuantityReaderScript(targets: CartReaderTarget[], dropship: boolean): string {
   return String.raw`(() => {
     const targets=${JSON.stringify(targets)};
     const expectedPath=${JSON.stringify(dropship ? "/daixiao_cart.htm" : "/cart.htm")};
-    const isCartPage=location.hostname==='cart.1688.com'&&location.pathname===expectedPath;
-    const oldRoot=document.querySelector('#cartV2Header');
-    const modernRoot=document.querySelector('[class*=cart--container]');
-    const modernHeader=modernRoot?.querySelector('[class*=header-bar--container]');
-    const modernTabs=[...(modernRoot?.querySelectorAll('[role=tab]')??[])];
-    const expectedTab=${JSON.stringify(dropship ? "分销" : "现货")};
-    const activeModernTab=modernTabs.find((tab)=>tab.getAttribute('aria-selected')==='true'||tab.classList.contains('active'));
-    const activeTabName=activeModernTab?.textContent?.trim().replace(/\s*\(\d+\)$/u,'')??'';
-    const modernModeMatches=modernTabs.length===0||activeTabName===expectedTab;
-    const modernLoaded=Boolean(modernRoot&&modernHeader&&modernModeMatches);
-    const oldLoaded=Boolean(oldRoot);
-    const readItemFields=(row)=>{
-      const candidates=[row,...row.querySelectorAll('*')].slice(0,120);
-      for(const candidate of candidates){
-        const fiberKey=Object.keys(candidate).find((key)=>key.startsWith('__reactFiber$'));
-        let fiber=fiberKey?candidate[fiberKey]:null;
-        for(let depth=0;fiber&&depth<12;depth+=1,fiber=fiber.return){
-          const fields=fiber.memoizedProps?.fields;
-          if(fields&&typeof fields==='object'&&fields.offerId!=null&&fields.skuId!=null)return fields;
-        }
-      }
-      return null;
-    };
-    const quantities={};
-    if(isCartPage&&(oldLoaded||modernLoaded)){
-      for(const target of targets){
-        if(oldLoaded){
-          const groups=[...document.querySelectorAll('[class*=groupRoot]')];
-          const matchingGroups=groups.filter((group)=>[...group.querySelectorAll('a[href*="detail.1688.com/offer/"]')].some((link)=>new URL(link.href).pathname==='/offer/'+target.productId+'.html'));
-          const rows=matchingGroups.flatMap((group)=>[...group.querySelectorAll('[class*=item--container]')]).filter((row)=>{const fields=readItemFields(row);return fields&&String(fields.offerId)===target.productId&&String(fields.skuId)===target.skuId});
-          quantities[target.key]=rows.map((row)=>Number(readItemFields(row)?.quantity??row.querySelector('[class*=quantityWrapper] input')?.value??NaN)).filter(Number.isFinite).reduce((sum,value)=>sum+value,0);
-          continue;
-        }
-        const rows=[...modernRoot.querySelectorAll('[class*=item--container--]')].filter((row)=>String(row.className).split(' ').some((name)=>name.startsWith('item--container--')));
-        const matchingRows=rows.filter((row)=>{
-          const fields=readItemFields(row);
-          return Boolean(fields&&String(fields.offerId)===target.productId&&String(fields.skuId)===target.skuId);
-        });
-        quantities[target.key]=matchingRows.map((row)=>{
-          const picker=row.querySelector('[class*=numberPicker]');
-          const input=picker?.querySelector('input:not([type=checkbox])');
-          const itemQuantity=Number(readItemFields(row)?.quantity??NaN);
-          const value=input?.value??picker?.getAttribute('aria-valuenow')??itemQuantity;
-          return Number(value);
-        }).filter(Number.isFinite).reduce((sum,value)=>sum+value,0);
-      }
+    const expectedPurchaseType=${JSON.stringify(dropship ? "consign_purchase_type" : "main_purchase_type")};
+    const notReady={state:'not_ready',pageNo:null,totalSkuCount:null,rowCount:0,quantities:{}};
+    if(location.hostname!=='cart.1688.com'||location.pathname!==expectedPath)return notReady;
+    // Both layouts expose the same cart model, through different React ancestors.
+    const anchor=document.querySelector('[data-cart-v2-main-panel]')
+      ??document.querySelector('[class*=cart--container] [class*=header-bar--container]');
+    const fiberKey=anchor&&Object.keys(anchor).find((key)=>key.startsWith('__reactFiber$'));
+    let fiber=fiberKey?anchor[fiberKey]:null;
+    let rootModel=null;
+    for(let depth=0;fiber&&depth<16;depth+=1,fiber=fiber.return){
+      const props=fiber.memoizedProps;
+      if(props?.type==='root'&&props.fields){rootModel=props;break;}
     }
-    return {loaded:isCartPage&&(oldLoaded||modernLoaded),quantities};
+    const fields=rootModel?.fields;
+    if(rootModel?.status!=='normal'||fields.purchaseType!==expectedPurchaseType)return notReady;
+
+    const valid=fields.validSkuCargos;
+    const invalid=fields.invalidSkuCargos;
+    const arraysReady=Array.isArray(valid)&&Array.isArray(invalid);
+    const rowCount=arraysReady?valid.length+invalid.length:0;
+    const page=fields.pageMeta;
+    const pageNo=Number.isSafeInteger(page?.pageNo)&&page.pageNo>=1?page.pageNo:null;
+    // Loaded rows accumulate across pages, but ordinary counts describe only the latest page.
+    const unpaginatedEmpty=page==null&&(fields.cartPageOption==null||fields.cartPageOption.endPage===true)
+      &&fields.totalSkuCount===0&&fields.cartSkuData?.totalSkuCount===0&&fields.cartSkuData.validSkuCount===0;
+    const total=unpaginatedEmpty?0:page?.cartTotalSkuCount;
+    const totalSkuCount=Number.isSafeInteger(total)&&total>=0?total:null;
+    const incomplete={state:'incomplete',pageNo,totalSkuCount,rowCount,quantities:{}};
+    if(!arraysReady||totalSkuCount===null)return incomplete;
+    if(!unpaginatedEmpty&&(pageNo===null||typeof page.isEndPage!=='boolean'))return incomplete;
+    if(page?.isEndPage===false&&rowCount<totalSkuCount)return {...incomplete,state:'has_more'};
+    if((!unpaginatedEmpty&&page.isEndPage!==true)||rowCount!==totalSkuCount)return incomplete;
+
+    const sumBySku=new Map();
+    const cartIds=new Set();
+    const invalidSkuKeys=new Set();
+    const isId=(value)=>typeof value==='string'?/^\d+$/u.test(value):Number.isSafeInteger(value)&&value>0;
+    const registerRow=(row)=>{
+      const cartId=row?.cartId;
+      if(!isId(row?.offerId)||!isId(row?.skuId)||!isId(cartId)||cartIds.has(String(cartId)))return null;
+      cartIds.add(String(cartId));
+      return String(row.offerId)+'\u0000'+String(row.skuId);
+    };
+    for(const row of valid){
+      const key=registerRow(row);
+      if(key===null||!isId(row.quantity))return incomplete;
+      const quantity=Number(row.quantity);
+      if(!Number.isSafeInteger(quantity)||quantity<=0)return incomplete;
+      const sum=(sumBySku.get(key)??0)+quantity;
+      if(!Number.isSafeInteger(sum))return incomplete;
+      sumBySku.set(key,sum);
+    }
+    for(const row of invalid){
+      const key=registerRow(row);
+      if(key===null)return incomplete;
+      invalidSkuKeys.add(key);
+    }
+    const quantities=Object.fromEntries(targets.map((target)=>{
+      const key=target.productId+'\u0000'+target.skuId;
+      return [target.key,invalidSkuKeys.has(key)?null:sumBySku.get(key)??0];
+    }));
+    return {state:'complete',pageNo,totalSkuCount,rowCount,quantities};
   })()`;
 }
 
@@ -280,6 +360,7 @@ function parseRecords(output: string): Array<Record<string, unknown>> {
 /** Reads a configured Feishu Base and correlates awaiting FBS/realFBS postings by offer_id. */
 export class StockPrepService {
   private batchRunning = false;
+  private activeProgress: { batchId: string; phase: StockPrepBatchProgress["phase"]; detail: string; submitted: Set<string>; currentItem: StockPrepBatchProgress["currentItem"] } | null = null;
   private authorization: { state: "pending" | "complete" | "failed"; message?: string; url?: string; qrCode?: string } | null = null;
 
   public constructor(private readonly database: AppDatabase, private readonly settings: SettingsRepository, private readonly config: AppConfig, private readonly runtime: StockPrepRuntime = {}) {
@@ -729,13 +810,56 @@ export class StockPrepService {
   public getBatch(id: string): Record<string, unknown> | null {
     const batch = this.database.prepare("SELECT * FROM stock_prep_batches WHERE id=?").get(id) as Record<string, unknown> | undefined;
     if (!batch) return null;
-    const items = this.database.prepare("SELECT * FROM stock_prep_batch_items WHERE batch_id=? ORDER BY created_at_ms").all(id);
-    return { ...batch, items };
+    const items = this.database.prepare("SELECT * FROM stock_prep_batch_items WHERE batch_id=? ORDER BY created_at_ms").all(id) as Array<StockPrepBatchItemRow & { status: string }>;
+    const active = this.activeProgress?.batchId === id ? this.activeProgress : null;
+    const progress: StockPrepBatchProgress | null = active ? {
+      phase: active.phase, detail: active.detail, currentItem: active.currentItem,
+      submittedCount: active.submitted.size,
+      processedCount: items.filter((item) => active.submitted.has(item.id) || ["added", "failed", "uncertain"].includes(item.status)).length,
+    } : null;
+    return { ...batch, items, progress };
   }
 
   public getLatestBatch(storeId: string): Record<string, unknown> | null {
     const batch = this.database.prepare("SELECT id FROM stock_prep_batches WHERE store_id=? ORDER BY created_at_ms DESC LIMIT 1").get(storeId) as { id: string } | undefined;
     return batch ? this.getBatch(batch.id) : null;
+  }
+
+  /** Lists recent batches so operators can retrieve diagnostics after another batch starts. */
+  public listRecentBatches(storeId: string): Array<{ id: string; status: string; created_at_ms: number }> {
+    return this.database.prepare("SELECT id,status,created_at_ms FROM stock_prep_batches WHERE store_id=? ORDER BY created_at_ms DESC LIMIT 20")
+      .all(storeId) as Array<{ id: string; status: string; created_at_ms: number }>;
+  }
+
+  /** Reads only the batch-scoped diagnostic file for an authenticated download. */
+  public readBatchDiagnostics(id: string): string | null {
+    if (!/^[0-9a-f-]{36}$/iu.test(id)) return null;
+    const path = join(this.config.DATA_DIR, "logs", "stock-prep", `${id}.ndjson`);
+    return existsSync(path) ? readFileSync(path, "utf8") : null;
+  }
+
+  /** Writes bounded, non-sensitive batch events without changing the purchasing outcome on I/O errors. */
+  private recordDiagnostic(batchId: string, event: Record<string, string | number | boolean | null>): void {
+    try {
+      const directory = join(this.config.DATA_DIR, "logs", "stock-prep");
+      mkdirSync(directory, { recursive: true });
+      const path = join(directory, `${batchId}.ndjson`);
+      const line = `${JSON.stringify({ at: new Date().toISOString(), batchId, ...event })}\n`;
+      if ((!existsSync(path) ? 0 : statSync(path).size) + Buffer.byteLength(line) <= DIAGNOSTIC_MAX_BYTES) appendFileSync(path, line, { mode: 0o600 });
+    } catch { /* Diagnostics must never affect a cart operation. */ }
+  }
+
+  /** Removes expired batch logs without touching unrelated service logs. */
+  private pruneDiagnostics(): void {
+    try {
+      const directory = join(this.config.DATA_DIR, "logs", "stock-prep");
+      if (!existsSync(directory)) return;
+      for (const name of readdirSync(directory)) {
+        if (!/^[0-9a-f-]{36}\.ndjson$/iu.test(name)) continue;
+        const path = join(directory, name);
+        if (Date.now() - statSync(path).mtimeMs > DIAGNOSTIC_RETENTION_MS) unlinkSync(path);
+      }
+    } catch { /* Retention errors must not block purchasing. */ }
   }
 
   /** Resets operator-selected terminal cart states without changing the actual 1688 cart. */
@@ -878,12 +1002,16 @@ export class StockPrepService {
     });
   }
 
-  private runBrowser(session: string, args: string[]): Promise<string> {
-    return this.runtime.openCli ? this.runtime.openCli(session, args) : runOpenCli(defaultOpenCliPath(), ["browser", session, ...args]);
+  private runBrowser(session: string, args: string[], timeoutMs?: number): Promise<string> {
+    return this.runtime.openCli ? this.runtime.openCli(session, args) : runOpenCli(defaultOpenCliPath(), ["browser", session, ...args], timeoutMs);
   }
 
   private async processBatch(batchId: string, storeId: string): Promise<void> {
     const now = Date.now();
+    this.activeProgress = { batchId, phase: "initializing", detail: "正在校验加购前购物车", submitted: new Set(), currentItem: null };
+    this.pruneDiagnostics();
+    const itemCount = this.database.prepare("SELECT COUNT(*) AS count FROM stock_prep_batch_items WHERE batch_id=?").get(batchId) as { count: number };
+    this.recordDiagnostic(batchId, { phase: "batch_start", itemCount: itemCount.count });
     this.database.prepare("UPDATE stock_prep_batches SET status='running',started_at_ms=? WHERE id=?").run(now, batchId);
     const session = `stock-prep-${batchId.slice(0, 8)}`;
     let cartMutationStarted = false;
@@ -895,18 +1023,28 @@ export class StockPrepService {
         if (productId) cartTargets.push({ ...item, productId, cartKey: `${productId}\u0000${item.sku_id}` });
         else this.finishBatchItem(batchId, storeId, item, "failed", "1688 商品链接格式无效");
       }
-      const before = cartTargets.length ? await this.cartQuantitiesByMode(session, cartTargets) : new Map<string, CartModeQuantities>();
+      const before = await this.readCarts(session, cartTargets, batchId, "before");
+      const readableTargets = cartTargets.filter((target) => {
+        if (CART_MODES.every((mode) => before[mode]?.[target.cartKey] != null)) return true;
+        this.finishBatchItem(batchId, storeId, target, "failed", "加购前购物车数量未能确认，本次未执行加购");
+        this.recordDiagnostic(batchId, { phase: "baseline_rejected", skuId: target.sku_id, productId: target.productId, status: "failed" });
+        return false;
+      });
       const attempted: ResolvedSkuTarget[] = [];
+      this.activeProgress.phase = "adding";
+      this.activeProgress.detail = "正在逐个提交加购，提交后统一复核";
       const productGroups = new Map<string, CartSkuTarget[]>();
-      for (const target of cartTargets) productGroups.set(target.productId, [...(productGroups.get(target.productId) ?? []), target]);
+      for (const target of readableTargets) productGroups.set(target.productId, [...(productGroups.get(target.productId) ?? []), target]);
       for (const group of productGroups.values()) {
         let targets: ResolvedSkuTarget[] = [];
+        this.activeProgress.currentItem = { offerId: group[0]!.offer_id, skuId: group[0]!.sku_id };
         try {
           const resolved = await this.resolveProductTargets(session, group);
           targets = resolved.targets;
           for (const failure of resolved.failures) this.finishBatchItem(batchId, storeId, failure.item, "failed", failure.error);
           if (!targets.length) continue;
           const prepared = await this.addResolvedSkuGroup(session, targets);
+          for (const target of prepared.attempted) this.recordDiagnostic(batchId, { phase: "click", skuId: target.sku_id, productId: target.productId, mode: target.dropship ? "dropship" : "wholesale", quantity: target.quantity });
           for (const failure of prepared.failures) this.finishBatchItem(batchId, storeId, failure.item, "failed", failure.error);
           attempted.push(...prepared.attempted);
           cartMutationStarted ||= prepared.clickStarted;
@@ -918,6 +1056,8 @@ export class StockPrepService {
             cartMutationStarted = true;
           }
           else for (const target of targets.length ? targets : group) this.finishBatchItem(batchId, storeId, target, "failed", message);
+        } finally {
+          this.activeProgress.currentItem = null;
         }
       }
 
@@ -927,38 +1067,55 @@ export class StockPrepService {
         group.push(target);
         attemptedByCartKey.set(target.cartKey, group);
       }
-      const expectedMinimums = new Map<string, CartMinimum>([...attemptedByCartKey].map(([cartKey, group]) => {
-        const mode = group[0]!.dropship ? "dropship" : "wholesale";
-        return [cartKey, { mode, quantity: (before.get(cartKey)?.[mode] ?? 0) + group.reduce((sum, target) => sum + target.quantity, 0) }] as const;
+      const verification = [...attemptedByCartKey].map(([cartKey, group]) => ({
+        cartKey, group, dropship: group[0]!.dropship, expectedDelta: group.reduce((sum, target) => sum + target.quantity, 0),
       }));
-      const after: Map<string, CartModeQuantities> = attempted.length ? await this.cartQuantitiesByMode(session, attempted, expectedMinimums) : new Map();
-      for (const [cartKey, group] of attemptedByCartKey) {
-        const dropship = group[0]!.dropship;
+      this.activeProgress.phase = "verifying";
+      this.activeProgress.detail = "加购提交结束，正在整批复核购物车";
+      this.activeProgress.currentItem = null;
+      const after = await this.readCarts(session, attempted, batchId, "after");
+      // Only a cart that disagrees with its expected snapshot is reopened, once and read-only.
+      for (const mode of CART_MODES) {
+        const needsRetry = verification.some(({ cartKey, dropship, expectedDelta }) => {
+          const baseline = before[mode]?.[cartKey];
+          const delta = dropship === (mode === "dropship") ? expectedDelta : 0;
+          return baseline != null && after[mode]?.[cartKey] !== baseline + delta;
+        });
+        if (needsRetry) after[mode] = (await this.readCart(session, attempted, mode, batchId, "retry_1")) ?? after[mode];
+      }
+      for (const { cartKey, group, dropship, expectedDelta } of verification) {
         const mode = dropship ? "dropship" : "wholesale";
         const otherMode = dropship ? "wholesale" : "dropship";
-        const beforeQuantity = before.get(cartKey)?.[mode] ?? 0;
-        const afterQuantity = after.get(cartKey)?.[mode] ?? 0;
-        const otherCartUnchanged = (after.get(cartKey)?.[otherMode] ?? 0) === (before.get(cartKey)?.[otherMode] ?? 0);
-        const expectedDelta = group.reduce((sum, target) => sum + target.quantity, 0);
+        const beforeQuantity = before[mode]?.[cartKey] ?? null;
+        const afterQuantity = after[mode]?.[cartKey] ?? null;
+        const otherBefore = before[otherMode]?.[cartKey] ?? null;
+        const otherAfter = after[otherMode]?.[cartKey] ?? null;
+        const otherCartUnchanged = otherBefore !== null && otherAfter !== null && otherAfter === otherBefore;
         for (const target of group) {
-          if (afterQuantity - beforeQuantity === expectedDelta && otherCartUnchanged) {
+          if (beforeQuantity !== null && afterQuantity !== null && afterQuantity - beforeQuantity === expectedDelta && otherCartUnchanged) {
             this.finishBatchItem(batchId, storeId, target, "added", null, beforeQuantity, afterQuantity);
+            this.recordDiagnostic(batchId, { phase: "result", skuId: target.sku_id, productId: target.productId, status: "added", before: beforeQuantity, after: afterQuantity });
           } else {
-            const otherBefore = before.get(cartKey)?.[otherMode] ?? 0;
-            const otherAfter = after.get(cartKey)?.[otherMode] ?? 0;
-            this.finishBatchItem(batchId, storeId, target, "uncertain", `目标购物车数量从 ${beforeQuantity} 变为 ${afterQuantity}，预期增加 ${expectedDelta}；另一购物车从 ${otherBefore} 变为 ${otherAfter}`, beforeQuantity, afterQuantity);
+            const reason = beforeQuantity === null || afterQuantity === null || otherBefore === null || otherAfter === null
+              ? "购物车目标 SKU 未完整读取"
+              : otherAfter !== otherBefore ? "另一购物车数量发生变化" : "目标购物车增加数量与预期不符";
+            this.finishBatchItem(batchId, storeId, target, "uncertain", `${reason}：目标购物车 ${beforeQuantity ?? "未读到"} → ${afterQuantity ?? "未读到"}，预期增加 ${expectedDelta}；另一购物车 ${otherBefore ?? "未读到"} → ${otherAfter ?? "未读到"}`, beforeQuantity, afterQuantity);
+            this.recordDiagnostic(batchId, { phase: "result", skuId: target.sku_id, productId: target.productId, status: "uncertain", reason, before: beforeQuantity, after: afterQuantity, expectedDelta, otherBefore, otherAfter });
           }
         }
       }
       const failed = this.database.prepare("SELECT COUNT(*) AS count FROM stock_prep_batch_items WHERE batch_id=? AND status<>'added'").get(batchId) as { count: number };
       this.database.prepare("UPDATE stock_prep_batches SET status=?,finished_at_ms=? WHERE id=?").run(failed.count ? "completed_with_errors" : "completed", Date.now(), batchId);
+      this.recordDiagnostic(batchId, { phase: "batch_end", status: failed.count ? "completed_with_errors" : "completed", failedItems: failed.count });
     } catch (error) {
       const message = error instanceof Error ? error.message : "1688 购物车校验失败";
       const unfinished = this.database.prepare("SELECT * FROM stock_prep_batch_items WHERE batch_id=? AND status IN ('queued','running')").all(batchId) as StockPrepBatchItemRow[];
       for (const item of unfinished) this.finishBatchItem(batchId, storeId, item, cartMutationStarted ? "uncertain" : "failed", message);
       this.database.prepare("UPDATE stock_prep_batches SET status='completed_with_errors',finished_at_ms=? WHERE id=?").run(Date.now(), batchId);
+      this.recordDiagnostic(batchId, { phase: "batch_end", status: "completed_with_errors", reason: "cart_or_browser_error", clickStarted: cartMutationStarted });
     } finally {
       await this.runBrowser(session, ["close"]).catch(() => undefined);
+      this.activeProgress = null;
       this.batchRunning = false;
     }
   }
@@ -970,29 +1127,16 @@ export class StockPrepService {
     const pageUrl = `https://detail.1688.com/offer/${productId}.html`;
     await this.runBrowser(session, ["open", pageUrl]);
     const skuIds = items.map((item) => item.sku_id);
-    const detail = parseCli<{ url: string; supplierName: string; skus: Array<{ skuId: string; attributes: string[]; availableQuantity: number | null }> }>(await this.runBrowser(session, ["eval", String.raw`(() => {
-      const desiredSkuIds=${JSON.stringify(skuIds)};
-      const decode=(value)=>{const node=document.createElement('textarea');node.innerHTML=String(value??'');return node.value.trim()};
-      const scripts=[...document.scripts].map((node)=>node.textContent||'').join('\n');
-      const matches=scripts.match(/\{[^{}]*"skuId"\s*:\s*"?\d+"?[^{}]*\}/g)||[];
-      const records=matches.map((text)=>{try{return JSON.parse(text)}catch{return null}}).filter(Boolean);
-      const normalizedScripts=scripts.replaceAll(String.fromCharCode(92)+'"','"');
-      const supplierNames=[...new Set([...normalizedScripts.matchAll(/"companyName"\s*:\s*"([^"]+)"/gu)].map((match)=>match[1]?.trim()).filter(Boolean))];
-      const skus=desiredSkuIds.flatMap((desiredSkuId)=>{
-        const sku=records.find((value)=>String(value.skuId)===desiredSkuId);
-        if(!sku)return [];
-        const explicit=[sku.sku1,sku.sku2].map(decode).filter(Boolean);
-        const specAttrs=decode(sku.specAttrs).split(/\s*>\s*/u).map((value)=>value.trim()).filter(Boolean);
-        const available=sku.canBookCount;
-        const availableQuantity=available==null||available===''||!Number.isFinite(Number(available))?null:Number(available);
-        return [{skuId:String(sku.skuId),attributes:explicit.length>=2?explicit:specAttrs,availableQuantity}];
-      });
-      return {url:location.href,supplierName:supplierNames.length===1?supplierNames[0]:'',skus};
-    })()`]));
+    const detail = parseCli<{ url: string; supplierNames: string[]; supplierConflict: boolean; skus: Array<{ skuId: string; attributes: string[]; availableQuantity: number | null }> }>(
+      await this.runBrowser(session, ["eval", buildStockPrepOfferReaderScript(productId, skuIds)]),
+    );
     if (detail.url !== pageUrl) throw new Error(`1688 商品页地址不匹配，目标商品 ${productId} 未能打开`);
-    if (!detail.supplierName) throw new Error("无法识别 1688 供应商名称，已阻止加购");
-    const dropship = this.getDropshipSuppliers().some((name) => name.localeCompare(detail.supplierName, undefined, { sensitivity: "base" }) === 0);
-    this.recordBatchRoute(items, detail.supplierName, dropship ? "dropship" : "wholesale");
+    if (detail.supplierConflict) throw new Error("1688 商品绑定的卖家身份冲突，已阻止加购");
+    const [supplierName] = detail.supplierNames;
+    if (!supplierName) throw new Error("无法识别 1688 供应商名称，已阻止加购");
+    const dropship = this.getDropshipSuppliers().some((name) =>
+      detail.supplierNames.some((verifiedName) => name.localeCompare(verifiedName, undefined, { sensitivity: "base" }) === 0));
+    this.recordBatchRoute(items, supplierName, dropship ? "dropship" : "wholesale");
     const resolvedBySku = new Map(detail.skus.map((sku) => [sku.skuId, sku]));
     const targets: ResolvedSkuTarget[] = [];
     const failures: TargetFailure[] = [];
@@ -1011,7 +1155,7 @@ export class StockPrepService {
         failures.push({ item, error: `库存不足：SKU ${item.sku_id} 可订购 ${sku.availableQuantity} 件，需要 ${item.quantity} 件` });
         continue;
       }
-      targets.push({ ...item, attributes, supplierName: detail.supplierName, dropship, availableQuantity: sku.availableQuantity });
+      targets.push({ ...item, attributes, supplierName, dropship, availableQuantity: sku.availableQuantity });
     }
     return { targets, failures };
   }
@@ -1037,6 +1181,7 @@ export class StockPrepService {
     if (targets.length > 1) return this.addResolvedSkusIndividually(session, targets);
 
     for (const target of targets) {
+      if (this.activeProgress) this.activeProgress.currentItem = { offerId: target.offer_id, skuId: target.sku_id };
       this.database.prepare("UPDATE stock_prep_batch_items SET status='running',updated_at_ms=? WHERE id=? AND status='queued'").run(Date.now(), target.id);
     }
     let frameIndex: number | null = null;
@@ -1059,26 +1204,29 @@ export class StockPrepService {
         failures.push({ item: target, error: error instanceof Error ? error.message : `SKU ${target.sku_id} 数量填写失败` });
       }
     }
-    if (!attempted.length) return { attempted, failures, clickStarted: false };
+    if (!attempted.length) {
+      if (this.activeProgress) this.activeProgress.currentItem = null;
+      return { attempted, failures, clickStarted: false };
+    }
 
     let clickStarted = false;
     try {
       if (dropship) {
         const frameArgs = (script: string): string[] => ["eval", script, "--frame", String(frameIndex)];
         const prepared = parseCli<{ buttonCount: number }>(await this.runBrowser(session, frameArgs(String.raw`(() => {
-          const buttons=[...document.querySelectorAll('button')].filter((button)=>button.innerText?.trim()==='加采购车'&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
+          const buttons=[...document.querySelectorAll('button')].filter((button)=>/^加采购车(?:\s|$)/u.test(button.innerText?.trim()??'')&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
           return {buttonCount:buttons.length};
         })()`)));
         if (prepared.buttonCount !== 1) throw new Error(`加购按钮定位失败：代发弹层中找到 ${prepared.buttonCount} 个“加采购车”按钮`);
         clickStarted = true;
         const click = parseCli<{ clicked: boolean; count: number }>(await this.runBrowser(session, frameArgs(String.raw`(() => {
-          const buttons=[...document.querySelectorAll('button')].filter((button)=>button.innerText?.trim()==='加采购车'&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
+          const buttons=[...document.querySelectorAll('button')].filter((button)=>/^加采购车(?:\s|$)/u.test(button.innerText?.trim()??'')&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
           if(buttons.length!==1)return {clicked:false,count:buttons.length};buttons[0].click();return {clicked:true,count:1};
         })()`)));
         if (!click.clicked || click.count !== 1) throw new Error(`代发弹层“加采购车”按钮无法唯一确认（匹配 ${click.count} 个）`);
       } else {
         const prepared = parseCli<{ buttonCount: number; visible: boolean }>(await this.runBrowser(session, ["eval", String.raw`(() => {
-          const buttons=[...document.querySelectorAll('button')].filter((button)=>button.innerText?.trim()==='加采购车'&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
+          const buttons=[...document.querySelectorAll('button')].filter((button)=>/^加采购车(?:\s|$)/u.test(button.innerText?.trim()??'')&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
           if(buttons.length!==1)return {buttonCount:buttons.length,visible:false};
           const button=buttons[0];button.scrollIntoView({block:'center',behavior:'instant'});const rect=button.getBoundingClientRect();
           return {buttonCount:1,visible:rect.width>0&&rect.height>0&&rect.top>=0&&rect.bottom<=window.innerHeight&&rect.left>=0&&rect.right<=window.innerWidth};
@@ -1087,7 +1235,7 @@ export class StockPrepService {
         if (!prepared.visible) throw new Error("加购按钮不可见：已尝试滚动，按钮仍未进入可视区域");
         clickStarted = true;
         const click = parseCli<{ clicked: boolean; count: number }>(await this.runBrowser(session, ["eval", String.raw`(() => {
-          const buttons=[...document.querySelectorAll('button')].filter((button)=>button.innerText?.trim()==='加采购车'&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
+          const buttons=[...document.querySelectorAll('button')].filter((button)=>/^加采购车(?:\s|$)/u.test(button.innerText?.trim()??'')&&!button.disabled&&(button.offsetWidth||button.offsetHeight||button.getClientRects().length));
           if(buttons.length!==1)return {clicked:false,count:buttons.length};buttons[0].click();return {clicked:true,count:1};
         })()`]));
         if (!click.clicked || click.count !== 1) throw new Error(`商品页“加采购车”按钮无法唯一确认（匹配 ${click.count} 个）`);
@@ -1096,6 +1244,10 @@ export class StockPrepService {
     } catch (error) {
       if (clickStarted && error instanceof Error && !error.message.startsWith("UNCERTAIN:")) throw new Error(`UNCERTAIN:${error.message}`);
       throw error;
+    } finally {
+      // A submitted click is not a verified cart result; only the later batch scan may mark it added.
+      if (clickStarted && this.activeProgress) for (const target of attempted) this.activeProgress.submitted.add(target.id);
+      if (this.activeProgress) this.activeProgress.currentItem = null;
     }
   }
 
@@ -1106,6 +1258,7 @@ export class StockPrepService {
     let clickStarted = false;
 
     for (const [index, target] of targets.entries()) {
+      if (this.activeProgress) this.activeProgress.currentItem = { offerId: target.offer_id, skuId: target.sku_id };
       try {
         if (index > 0) await this.runBrowser(session, ["open", `https://detail.1688.com/offer/${target.productId}.html`]);
         const prepared = await this.addResolvedSkuGroup(session, [target]);
@@ -1181,60 +1334,63 @@ export class StockPrepService {
     throw new Error("1688 代发规格 iframe 未打开");
   }
 
-  private async cartQuantitiesByMode(session: string, targets: CartSkuTarget[], minimums = new Map<string, CartMinimum>()): Promise<Map<string, CartModeQuantities>> {
-    const result = new Map(targets.map((target) => [target.cartKey, { wholesale: 0, dropship: 0 }]));
-    for (const dropship of [false, true]) {
-      const mode = dropship ? "dropship" : "wholesale";
-      const modeMinimums = new Map([...minimums].filter(([, minimum]) => minimum.mode === mode).map(([key, minimum]) => [key, minimum.quantity]));
-      const quantities = await this.cartQuantities(session, targets, modeMinimums, dropship);
-      for (const [key, quantity] of quantities) result.get(key)![mode] = quantity;
-    }
-    return result;
+  /** Reads both cart modes without sharing or merging their quantities. */
+  private async readCarts(session: string, targets: CartSkuTarget[], batchId: string, phase: string): Promise<CartSnapshots> {
+    const snapshots: CartSnapshots = { wholesale: null, dropship: null };
+    if (!targets.length) return snapshots;
+    for (const mode of CART_MODES) snapshots[mode] = await this.readCart(session, targets, mode, batchId, phase);
+    return snapshots;
   }
 
-  /** Reads matching SKU quantities from either the legacy or the current 1688 cart layout. */
-  private async cartQuantities(session: string, targets: CartSkuTarget[], minimums = new Map<string, number>(), dropship = false): Promise<Map<string, number>> {
-    await this.runBrowser(session, ["open", dropship ? "https://cart.1688.com/daixiao_cart.htm" : "https://cart.1688.com/cart.htm"]);
-    const scrollSelector = String.raw`(() => {
-      const candidates=[document.scrollingElement,...document.querySelectorAll('main,section,div')].filter((node,index,all)=>{
-        if(!(node instanceof HTMLElement)||all.indexOf(node)!==index||node.clientHeight<180||node.scrollHeight<=node.clientHeight+80)return false;
-        if(node===document.scrollingElement)return true;
-        const overflow=getComputedStyle(node).overflowY;
-        return overflow==='auto'||overflow==='scroll';
-      });
-      let moved=false;
-      for(const node of candidates){
-        const maximum=Math.max(0,node.scrollHeight-node.clientHeight);
-        const next=Math.min(maximum,node.scrollTop+Math.max(500,Math.floor(node.clientHeight*0.8)));
-        if(next>node.scrollTop+2){node.scrollTop=next;node.dispatchEvent(new Event('scroll',{bubbles:true}));moved=true;}
-      }
-      window.dispatchEvent(new Event('scroll'));
-      return {moved,scrollers:candidates.length};
-    })()`;
-    await this.runBrowser(session, ["eval", String.raw`(() => {
-      for(const node of [document.scrollingElement,...document.querySelectorAll('main,section,div')]){
-        if(node instanceof HTMLElement&&node.scrollHeight>node.clientHeight+80)node.scrollTop=0;
-      }
-      window.scrollTo(0,0);
-      return {reset:true};
-    })()`]);
-    const serialized = targets.map((target) => ({ key: target.cartKey, productId: target.productId, skuId: target.sku_id }));
-    const selector = buildCartQuantityReaderScript(serialized, dropship);
-    let loaded = false;
-    let quantities: Record<string, number> = {};
-    let stableEndPasses = 0;
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const result = parseCli<{ loaded: boolean; quantities: Record<string, number> }>(await this.runBrowser(session, ["eval", selector]));
-      loaded = result.loaded;
-      for (const [key, quantity] of Object.entries(result.quantities)) quantities[key] = Math.max(quantities[key] ?? 0, quantity);
-      if (loaded && minimums.size > 0 && [...minimums].every(([key, minimum]) => (quantities[key] ?? 0) >= minimum)) break;
-      const scroll = parseCli<{ moved: boolean }>(await this.runBrowser(session, ["eval", scrollSelector]));
-      stableEndPasses = loaded ? (scroll.moved ? 0 : stableEndPasses + 1) : 0;
-      if (loaded && stableEndPasses >= 2) break;
-      if (attempt < 29) await (this.runtime.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))))(500);
+  /** Waits briefly for a complete cart model; a rendered page alone is not a valid baseline. */
+  private async readCart(session: string, targets: CartSkuTarget[], mode: CartMode, batchId: string, phase: string): Promise<CartQuantities | null> {
+    const dropship = mode === "dropship";
+    if (this.activeProgress) {
+      const action = this.activeProgress.phase === "initializing" ? "加购前校验" : "加购后复核";
+      const modeName = dropship ? "代发车" : "批发车";
+      this.activeProgress.detail = `${action}：正在读取${modeName}${phase.startsWith("retry") ? "（异常项只读补查）" : ""}`;
     }
-    if (!loaded) throw new Error("1688 购物车页面未能加载");
-    return new Map(Object.entries(quantities));
+    const script = buildCartQuantityReaderScript(targets.map(({ cartKey, productId, sku_id }) => ({ key: cartKey, productId, skuId: sku_id })), dropship);
+    const startedAt = Date.now();
+    let snapshot: CartReaderResult | null = null;
+    let attempts = 0;
+    let lastRequestedPage = 0;
+    let stalledPolls = 0;
+    let browserError = false;
+    try {
+      const url = dropship ? "https://cart.1688.com/daixiao_cart.htm" : "https://cart.1688.com/cart.htm";
+      await this.runBrowser(session, ["open", url], CART_READ_TIMEOUT_MS);
+      while (stalledPolls < CART_READ_STALLED_POLLS) {
+        const remaining = CART_READ_TIMEOUT_MS - (Date.now() - startedAt);
+        if (remaining <= 0) break;
+        attempts += 1;
+        snapshot = parseCli<CartReaderResult>(await this.runBrowser(session, ["eval", script], remaining));
+        if (snapshot.state === "complete") break;
+        if (snapshot.state === "has_more" && snapshot.pageNo !== null && snapshot.pageNo > lastRequestedPage) {
+          const scrollTimeout = CART_READ_TIMEOUT_MS - (Date.now() - startedAt);
+          if (scrollTimeout <= 0) break;
+          // Trigger the cart's own infinite scroll only once for each page.
+          await this.runBrowser(session, ["eval", REQUEST_NEXT_CART_PAGE], scrollTimeout);
+          lastRequestedPage = snapshot.pageNo;
+          stalledPolls = 0;
+        } else if (++stalledPolls >= CART_READ_STALLED_POLLS) break;
+        await (this.runtime.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))))(300);
+      }
+    } catch {
+      browserError = true;
+    }
+
+    const quantities = snapshot?.state === "complete" ? snapshot.quantities : null;
+    this.recordDiagnostic(batchId, {
+      phase, mode, pageNo: snapshot?.pageNo ?? null, totalSkuCount: snapshot?.totalSkuCount ?? null, rowCount: snapshot?.rowCount ?? 0,
+      endReason: browserError ? "browser_error" : snapshot?.state ?? "not_ready",
+      elapsedMs: Date.now() - startedAt, attempts,
+    });
+    for (const target of targets) {
+      const quantity = quantities?.[target.cartKey] ?? null;
+      this.recordDiagnostic(batchId, { phase: "cart_quantity", readPhase: phase, mode, skuId: target.sku_id, productId: target.productId, quantity });
+    }
+    return quantities;
   }
 
   private finishBatchItem(batchId: string, storeId: string, item: StockPrepBatchItemRow, status: "added" | "failed" | "uncertain", error: string | null, cartBefore: number | null = null, cartAfter: number | null = null): void {
