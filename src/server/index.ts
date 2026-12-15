@@ -54,8 +54,8 @@ const syncService = new SyncService(
 );
 const updates = new UpdateService(config, proxySettings);
 const finance = new FinanceAnalysisService(config, stores, new FinanceRepository(database), new PostingsRepository(database), proxySettings);
-const storeOperations = new StoreOperationsService(config, stores, proxySettings);
 const exchangeRate = new ExchangeRateService(new SettingsRepository(database), proxySettings.createFetch());
+const storeOperations = new StoreOperationsService(config, stores, proxySettings, { exchangeRate });
 const pricingScenarios = new PricingScenariosRepository(database);
 const inventory = new InventoryMonitorService(config, stores, new InventoryRepository(database), events, proxySettings);
 const selection = new SelectionModule(config, database, {

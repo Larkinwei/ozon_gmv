@@ -34,7 +34,7 @@ describe("store operations API", () => {
       proxySettings,
       new ProductImageService(new ProductImagesRepository(context.database)),
     );
-    const snapshot: StoreOperationsSnapshot = { generatedAt: "2026-08-31T12:00:00.000Z", stores: [] };
+    const snapshot: StoreOperationsSnapshot = { generatedAt: "2026-08-31T12:00:00.000Z", rubPerCny: null, stores: [] };
     const operations: StoreOperationsReader = {
       getOverview: vi.fn(async () => snapshot),
       getQuestionDetail: vi.fn(async () => null),

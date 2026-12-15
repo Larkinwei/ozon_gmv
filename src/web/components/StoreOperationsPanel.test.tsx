@@ -10,6 +10,7 @@ import { StoreOperationsPanel } from "./StoreOperationsPanel";
 
 const snapshot: StoreOperationsSnapshot = {
   generatedAt: "2026-08-31T12:00:00.000Z",
+  rubPerCny: "10",
   stores: [{
     storeId: "store-1",
     storeName: "店铺 A",
@@ -56,11 +57,11 @@ describe("StoreOperationsPanel", () => {
     render(<StoreOperationsPanel snapshot={snapshot} isLoading={false} error={null} onRetry={() => undefined} />);
 
     expect(screen.getByRole("heading", { name: "店铺余额" })).toBeInTheDocument();
-    expect(screen.getByText("当前余额")).toBeInTheDocument();
+    expect(screen.getByText("今日余额")).toBeInTheDocument();
     expect(screen.getByText("周期开始余额")).toBeInTheDocument();
     expect(screen.getByText("周期入账")).toBeInTheDocument();
     expect(screen.getByText((_, element) => (
-      element?.tagName === "STRONG" && element.textContent === "1\u00a0450,75\u00a0₽"
+      element?.tagName === "STRONG" && element.textContent === "¥145.08"
     ))).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "买家问题" })).not.toBeInTheDocument();
     expect(screen.queryByText("BUYER QUESTIONS")).not.toBeInTheDocument();
@@ -84,11 +85,17 @@ describe("StoreOperationsPanel", () => {
     };
     render(<StoreOperationsPanel snapshot={multiStoreSnapshot} isLoading={false} error={null} onRetry={() => undefined} />);
 
-    expect(screen.getAllByText("当前余额")).toHaveLength(2);
+    expect(screen.getAllByText("今日余额")).toHaveLength(2);
     expect(screen.getByText("店铺 B")).toBeInTheDocument();
     expect(screen.queryByText("余额明细")).not.toBeInTheDocument();
     expect(screen.queryByText("付款金额")).not.toBeInTheDocument();
     expect(screen.queryByText("周期开始余额")).not.toBeInTheDocument();
+  });
+
+  it("shows the original currency when no exchange rate is available", () => {
+    render(<StoreOperationsPanel snapshot={{ ...snapshot, rubPerCny: null }} isLoading={false} error={null} onRetry={() => undefined} />);
+    expect(screen.getByText("汇率不可用时显示原币种")).toBeInTheDocument();
+    expect(screen.getByText((_, element) => element?.tagName === "STRONG" && element.textContent === "1\u00a0450,75\u00a0₽")).toBeInTheDocument();
   });
 
   it("hides store names and every balance value in privacy mode", () => {
@@ -96,6 +103,6 @@ describe("StoreOperationsPanel", () => {
 
     expect(screen.queryByText("店铺 A")).not.toBeInTheDocument();
     expect(screen.getAllByText(HIDDEN_PLACEHOLDER)).toHaveLength(4);
-    expect(screen.queryByText("1\u00a0450,75\u00a0₽")).not.toBeInTheDocument();
+    expect(screen.queryByText("¥145.08")).not.toBeInTheDocument();
   });
 });

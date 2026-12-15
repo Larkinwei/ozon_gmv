@@ -408,7 +408,7 @@ export class OzonClient {
     await this.request("/v4/posting/fbs/ship", { posting_number: postingNumber, packages: [{ products: products.map(({ productId, quantity }) => ({ product_id: productId, quantity })) }], with: { additional_data: true } }, null);
   }
 
-  /** Reads the Ozon balance report for the most recent 30-day reporting window. */
+  /** Reads the Ozon balance report for the requested calendar dates. */
   public async getFinanceBalance(dateFrom: Date, dateTo: Date): Promise<OzonFinanceBalance> {
     const response = await this.request("/v1/finance/balance", {
       date_from: formatFinanceDate(dateFrom),

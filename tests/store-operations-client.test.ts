@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { OzonClient } from "../src/server/ozon/client";
 
 describe("Ozon store operations client", () => {
-  it("reads the current 30-day finance balance report", async () => {
+  it("reads the requested finance balance report", async () => {
     let requestUrl = "";
     let requestBody: Record<string, unknown> = {};
     const fetchImplementation = (async (input: URL | RequestInfo, init?: RequestInit) => {

@@ -296,11 +296,13 @@ export interface WallboardBalanceStoreView {
 
 export interface WallboardBalanceSnapshot {
   generatedAt: string;
+  rubPerCny: string | null;
   stores: WallboardBalanceStoreView[];
 }
 
 export interface StoreOperationsSnapshot {
   generatedAt: string;
+  rubPerCny: string | null;
   stores: StoreOperationsStoreView[];
 }
 

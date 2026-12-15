@@ -34,7 +34,7 @@ describe("StoreOperationsService", () => {
       apiKeyExpiresAt: null,
     });
 
-    let nowMs = Date.parse("2026-08-31T12:00:00.000Z");
+    let nowMs = Date.parse("2026-08-31T23:59:00.000Z");
     let storeABalanceAttempts = 0;
     const storeABalance = vi.fn(async () => {
       storeABalanceAttempts += 1;
@@ -99,11 +99,19 @@ describe("StoreOperationsService", () => {
       context.config,
       stores,
       new ProxySettingsService(context.config, settings),
-      { clientFactory, now: () => new Date(nowMs), cacheTtlMs: 5 * 60_000 },
+      {
+        clientFactory,
+        now: () => new Date(nowMs),
+        cacheTtlMs: 5 * 60_000,
+        exchangeRate: { view: () => ({ available: true, rate: "10", fromCurrency: "CNY", toCurrency: "RUB", source: null, effectiveDate: null, checkedAt: null, fetchedAt: null, error: null }) },
+      },
     );
 
     try {
       const first = await service.getOverview([]);
+      expect(first.rubPerCny).toBe("10");
+      // The balance card must request a single day, including across month boundaries.
+      expect(storeABalance).toHaveBeenNthCalledWith(1, new Date(nowMs), new Date(nowMs));
       expect(first.stores[0]).toMatchObject({
         storeId: STORE_A_ID,
         balance: {
@@ -121,6 +129,7 @@ describe("StoreOperationsService", () => {
       nowMs += 5 * 60_000 + 1;
       const refreshed = await service.getOverview([STORE_A_ID]);
       expect(storeABalance).toHaveBeenCalledTimes(2);
+      expect(storeABalance).toHaveBeenNthCalledWith(2, new Date(nowMs), new Date(nowMs));
       expect(refreshed.stores[0]).toMatchObject({
         balance: {
           primary: { amount: "125.00", currency: "RUB" },
@@ -128,6 +137,7 @@ describe("StoreOperationsService", () => {
         },
         questions: { status: { state: "ok" } },
       });
+      expect((await service.getBalanceOverview([STORE_A_ID])).rubPerCny).toBe("10");
     } finally {
       context.cleanup();
     }

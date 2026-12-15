@@ -447,6 +447,7 @@ export async function fetchWallboardBalances(storeId: string, platform: StorePla
     const snapshot = createDemoStoreOperations(storeId);
     return {
       generatedAt: snapshot.generatedAt,
+      rubPerCny: snapshot.rubPerCny,
       stores: snapshot.stores
         .filter((store) => platform === "all" || store.platform === platform)
         .map(({ storeId: id, storeName, storeColor, platform: storePlatform, balance }) => ({

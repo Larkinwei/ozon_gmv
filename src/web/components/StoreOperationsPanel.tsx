@@ -9,7 +9,7 @@ import type {
   WallboardBalanceSnapshot,
 } from "../../shared/contracts";
 import { HIDDEN_PLACEHOLDER } from "../dashboard-privacy";
-import { formatBeijingTime, formatMoney } from "../format";
+import { formatBeijingTime, formatDashboardMoney, formatMoney } from "../format";
 
 interface StoreOperationsPanelProps {
   snapshot: StoreOperationsSnapshot | WallboardBalanceSnapshot | undefined;
@@ -74,22 +74,28 @@ function StatusMessage({ status }: { status: StoreOperationsStatus }): React.JSX
   );
 }
 
-function formatBalanceMetric(value: StoreBalanceView["openingBalance"], privacyHidden: boolean): string {
-  return privacyHidden ? HIDDEN_PLACEHOLDER : value ? formatMoney(value) : "—";
+/** Converts ruble balances using the cached CBR quote; never relabels an unconverted amount. */
+function formatBalanceMetric(value: StoreBalanceView["openingBalance"], privacyHidden: boolean, rubPerCny: string | null): string {
+  if (privacyHidden) return HIDDEN_PLACEHOLDER;
+  if (!value) return "—";
+  if (value.currency === "RUB" && rubPerCny && Number.isFinite(Number(rubPerCny)) && Number(rubPerCny) > 0) {
+    return formatDashboardMoney({ amount: String(Number(value.amount) / Number(rubPerCny)), currency: "CNY" });
+  }
+  return formatMoney(value);
 }
 
-function BalanceMetrics({ balance, privacyHidden }: { balance: StoreBalanceView; privacyHidden: boolean }): React.JSX.Element {
+function BalanceMetrics({ balance, privacyHidden, rubPerCny }: { balance: StoreBalanceView; privacyHidden: boolean; rubPerCny: string | null }): React.JSX.Element {
   return (
     <dl className="operations-balance-metrics">
-      <div><dt>周期开始余额</dt><dd>{formatBalanceMetric(balance.openingBalance, privacyHidden)}</dd></div>
-      <div><dt>周期入账</dt><dd>{formatBalanceMetric(balance.accrued, privacyHidden)}</dd></div>
+      <div><dt>周期开始余额</dt><dd>{formatBalanceMetric(balance.openingBalance, privacyHidden, rubPerCny)}</dd></div>
+      <div><dt>周期入账</dt><dd>{formatBalanceMetric(balance.accrued, privacyHidden, rubPerCny)}</dd></div>
     </dl>
   );
 }
 
 type BalanceStoreRowView = Pick<StoreOperationsStoreView, "storeId" | "storeName" | "storeColor" | "platform" | "balance"> | WallboardBalanceSnapshot["stores"][number];
 
-function BalanceStoreRow({ store, showMetrics, privacyHidden }: { store: BalanceStoreRowView; showMetrics: boolean; privacyHidden: boolean }): React.JSX.Element {
+function BalanceStoreRow({ store, showMetrics, privacyHidden, rubPerCny }: { store: BalanceStoreRowView; showMetrics: boolean; privacyHidden: boolean; rubPerCny: string | null }): React.JSX.Element {
   const { balance } = store;
   return (
     <article className={`operations-store-row${showMetrics ? "" : " operations-store-row--compact"}`}>
@@ -103,10 +109,10 @@ function BalanceStoreRow({ store, showMetrics, privacyHidden }: { store: Balance
       {balance.primary ? (
         <>
           <div className="operations-balance-primary">
-            <strong>{privacyHidden ? HIDDEN_PLACEHOLDER : formatMoney(balance.primary)}</strong>
-            <span>当前余额</span>
+            <strong>{formatBalanceMetric(balance.primary, privacyHidden, rubPerCny)}</strong>
+            <span>{store.platform === "ozon" ? "今日余额" : "当前余额"}</span>
           </div>
-          {showMetrics && store.platform === "ozon" && <BalanceMetrics balance={balance} privacyHidden={privacyHidden} />}
+          {showMetrics && store.platform === "ozon" && <BalanceMetrics balance={balance} privacyHidden={privacyHidden} rubPerCny={rubPerCny} />}
         </>
       ) : (
         <div className="operations-empty-row operations-empty-row--balance">
@@ -159,12 +165,13 @@ export function StoreOperationsPanel({ snapshot, isLoading, error, onRetry, priv
           <div>
             <p className="eyebrow">STORE FINANCE</p>
             <h2 id="balance-operations-title">店铺余额</h2>
+            <p className="operations-updated-at">{snapshot.rubPerCny ? `人民币折算 · ¥1 = ₽${snapshot.rubPerCny}` : "汇率不可用时显示原币种"}</p>
           </div>
           <span className="operations-card-count">{snapshot.stores.length} 家店铺</span>
         </div>
         <div className={`operations-store-list${snapshot.stores.length === 1 ? " operations-store-list--single" : ""}`}>
           {snapshot.stores.map((store) => (
-          <BalanceStoreRow key={store.storeId} store={store} showMetrics={snapshot.stores.length === 1} privacyHidden={privacyHidden} />
+          <BalanceStoreRow key={store.storeId} store={store} showMetrics={snapshot.stores.length === 1} privacyHidden={privacyHidden} rubPerCny={snapshot.rubPerCny} />
           ))}
         </div>
       </section>

@@ -319,7 +319,7 @@ export function createDemoStoreOperations(selectedStoreId: string): StoreOperati
         },
       };
     });
-  return { generatedAt, stores };
+  return { generatedAt, rubPerCny: "10", stores };
 }
 
 /** Returns one non-PII demo question for the read-only question detail drawer. */

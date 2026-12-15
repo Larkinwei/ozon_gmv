@@ -210,7 +210,7 @@ export async function buildAdminApp(dependencies: AppDependencies): Promise<Fast
     fetchImplementation: proxySettings.createFetch(),
   });
   const publishDrafts = dependencies.publishDrafts ?? new PublishDraftsModule(database);
-  const storeOperations = dependencies.storeOperations ?? new StoreOperationsService(config, stores, proxySettings);
+  const storeOperations = dependencies.storeOperations ?? new StoreOperationsService(config, stores, proxySettings, { exchangeRate: dependencies.exchangeRate });
   const finance = dependencies.finance ?? new FinanceAnalysisService(config, stores, new FinanceRepository(database), new PostingsRepository(database), proxySettings);
   const storefrontPrices = new StorefrontPriceMonitorService(database, () => settings.get("selection.categories.opencli_path"));
   const performanceAds = new PerformanceAdsService(config, database, stores, proxySettings, settings);
@@ -276,7 +276,7 @@ export async function buildWallboardApp(dependencies: AppDependencies): Promise<
   const stores = new StoresRepository(database);
   const storeOperations = dependencies.storeOperations && "getBalanceOverview" in dependencies.storeOperations
     ? dependencies.storeOperations as StoreOperationsReader & WallboardBalanceReader
-    : new StoreOperationsService(config, stores, dependencies.proxySettings);
+    : new StoreOperationsService(config, stores, dependencies.proxySettings, { exchangeRate: dependencies.exchangeRate });
   const authorization = wallboardAuthorization(pairings);
 
   registerWallboardPairingRoutes(app, pairings);

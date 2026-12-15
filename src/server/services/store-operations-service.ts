@@ -1,5 +1,3 @@
-import { subDays } from "date-fns";
-
 import type {
   BuyerQuestionView,
   Money,
@@ -19,6 +17,7 @@ import { decryptSecret } from "../security/encryption";
 import { OzonApiError, OzonClient, type OzonFinanceAmount, type OzonQuestion, type OzonQuestionCount, type OzonQuestionList } from "../ozon/client";
 import { WildberriesApiError, WildberriesClient } from "../wildberries/client";
 import type { ProxySettingsService } from "./proxy-settings-service";
+import type { ExchangeRateService } from "./exchange-rate-service";
 
 const QUESTION_PREVIEW_LIMIT = 5;
 const CACHE_TTL_MS = 5 * 60_000;
@@ -49,6 +48,7 @@ export interface WallboardBalanceReader {
 }
 
 interface StoreOperationsServiceOptions {
+  exchangeRate?: Pick<ExchangeRateService, "view"> | undefined;
   clientFactory?: (store: StoreRecord) => StoreOperationsClient | WildberriesOperationsClient;
   now?: () => Date;
   cacheTtlMs?: number;
@@ -169,6 +169,7 @@ export class StoreOperationsService implements StoreOperationsReader, WallboardB
   private readonly clientFactory: (store: StoreRecord) => StoreOperationsClient | WildberriesOperationsClient;
   private readonly now: () => Date;
   private readonly cacheTtlMs: number;
+  private readonly exchangeRate: Pick<ExchangeRateService, "view"> | undefined;
 
   public constructor(
     private readonly config: AppConfig,
@@ -178,6 +179,7 @@ export class StoreOperationsService implements StoreOperationsReader, WallboardB
   ) {
     this.now = options.now ?? (() => new Date());
     this.cacheTtlMs = options.cacheTtlMs ?? CACHE_TTL_MS;
+    this.exchangeRate = options.exchangeRate;
     this.clientFactory = options.clientFactory ?? ((store) => {
       const secret = decryptSecret(store.apiKeyCiphertext, this.config.ENCRYPTION_KEY);
       if (store.platform === "wildberries") {
@@ -201,7 +203,7 @@ export class StoreOperationsService implements StoreOperationsReader, WallboardB
       ? activeStores
       : activeStores.filter((store) => storeIds.includes(store.id));
     const storeViews = await Promise.all(selectedStores.map((store) => this.getStoreView(store)));
-    return { generatedAt: this.now().toISOString(), stores: storeViews };
+    return { generatedAt: this.now().toISOString(), rubPerCny: this.balanceExchangeRate(), stores: storeViews };
   }
 
   /** Reads only balances for the private wallboard without requesting buyer-question data. */
@@ -217,7 +219,15 @@ export class StoreOperationsService implements StoreOperationsReader, WallboardB
       platform: store.platform,
       balance: await this.getBalance(store),
     })));
-    return { generatedAt: this.now().toISOString(), stores };
+    return { generatedAt: this.now().toISOString(), rubPerCny: this.balanceExchangeRate(), stores };
+  }
+
+  /** Returns the cached CBR quote without making an external request for each dashboard refresh. */
+  private balanceExchangeRate(): string | null {
+    const snapshot = this.exchangeRate?.view();
+    return snapshot?.available && snapshot.rate && Number.isFinite(Number(snapshot.rate)) && Number(snapshot.rate) > 0
+      ? snapshot.rate
+      : null;
   }
 
   public async getQuestionDetail(storeId: string, questionId: string): Promise<BuyerQuestionView | null> {
@@ -355,9 +365,9 @@ export class StoreOperationsService implements StoreOperationsReader, WallboardB
     previous: StoreBalanceView | undefined,
   ): Promise<StoreBalanceView> {
     const dateTo = this.now();
-    const dateFrom = subDays(dateTo, 30);
     try {
-      const value = await client.getFinanceBalance(dateFrom, dateTo);
+      // Ozon's period closing balance can be zero across month boundaries; request today's report for the balance card.
+      const value = await client.getFinanceBalance(dateTo, dateTo);
       const closingBalance = toMoney(value.closingBalance);
       if (!closingBalance) {
         throw new Error("Finance balance report is missing the closing balance");
