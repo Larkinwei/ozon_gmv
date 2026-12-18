@@ -9,6 +9,7 @@ import type { AppDatabase } from "../db/database";
 import type { SettingsRepository } from "../db/settings-repository";
 import type { AppConfig } from "../config";
 import type { StockPrepBatchProgress } from "../../shared/stock-prep-contracts";
+import { postingBlockReason } from "../../shared/stock-prep-eligibility";
 import { decryptSecret, encryptSecret } from "../security/encryption";
 import { runOpenCli, defaultOpenCliPath } from "./opencli-runtime";
 
@@ -641,23 +642,7 @@ export class StockPrepService {
     for (const entries of entriesByPosting.values()) {
       const skuCount = new Set(entries.map(({ order }) => order.offerId)).size;
       const pieceCount = entries.reduce((sum, { order }) => sum + order.quantity, 0);
-      const blocked = entries.find(({ group, order }) => {
-        if (order.riskLevel === "blacklist" || order.riskLevel === "review" && !order.approved) return true;
-        if (order.state === "added") return false;
-        if (!group.offerUrl || !group.skuId || order.state === "unmatched") return true;
-        return !["pending", "failed"].includes(order.state);
-      });
-      const actionable = entries.some(({ group, order }) => Boolean(group.offerUrl && group.skuId) && ["pending", "failed"].includes(order.state));
-      let blockReason: string | null = null;
-      if (blocked) {
-        const { group, order } = blocked;
-        if (order.riskLevel === "blacklist") blockReason = `同一发货单中的货号 ${order.offerId} 命中买家黑名单`;
-        else if (order.riskLevel === "review" && !order.approved) blockReason = `同一发货单中的货号 ${order.offerId} 尚未完成人工风险确认`;
-        else if (!group.offerUrl || !group.skuId || order.state === "unmatched") blockReason = `同一发货单中的货号 ${order.offerId} ${order.error ?? group.error ?? "没有有效飞书映射"}`;
-        else if (order.state === "uncertain") blockReason = `同一发货单中的货号 ${order.offerId} 加购结果待核实`;
-        else if (order.state === "adding") blockReason = `同一发货单中的货号 ${order.offerId} 正在加购`;
-        else blockReason = `同一发货单中的货号 ${order.offerId} 当前不能加购`;
-      } else if (!actionable) blockReason = "该发货单所有商品均已标记已加购";
+      const blockReason = postingBlockReason(entries);
       const canAdd = blockReason === null;
       for (const { order } of entries) {
         order.postingSkuCount = skuCount;
@@ -751,7 +736,7 @@ export class StockPrepService {
       const reference = postingEntries[0]?.order;
       if (!reference?.postingCanAdd) throw new Error(`发货单 ${postingNumber} 暂停加购：${reference?.postingBlockReason ?? "整单条件不完整"}`);
       const missing = postingEntries.filter(({ group, order }) => group.offerUrl && group.skuId && ["pending", "failed"].includes(order.state) && !selectedIds.has(`${order.postingNumber}\u0000${order.offerId}`));
-      if (missing.length) throw new Error(`发货单 ${postingNumber} 必须整单加购，尚未选择货号 ${missing.map(({ order }) => order.offerId).join("、")}`);
+      if (missing.length) throw new Error(`发货单 ${postingNumber} 必须一起加购所有已匹配的待采购明细，尚未选择货号 ${missing.map(({ order }) => order.offerId).join("、")}`);
     }
     const itemGroups = new Map<string, { url: string; skuId: string; offerId: string; quantity: number; keys: string[] }>();
     for (const key of uniqueKeys) {

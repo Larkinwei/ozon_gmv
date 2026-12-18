@@ -471,7 +471,46 @@ describe("StockPrepService", () => {
     expect(mapped.orders.every((order) => order.error === null)).toBe(true);
   });
 
-  it("blocks every mapped SKU in a posting while one sibling has no mapping, then accepts manual procurement", async () => {
+  it("only submits mapped items after approval and leaves missing siblings for manual procurement", async () => {
+    const { database, service, metrics } = fixture();
+    database.prepare("INSERT INTO posting_items (posting_id,offer_id,name,quantity) VALUES (?,?,?,?)")
+      .run("p1", "UNMAPPED", "Missing sibling", 2);
+    const postingNumber = "10000001-part-1";
+    const key = { postingNumber, offerId: "1645-2-XXL" };
+    const unmatched = { postingNumber, offerId: "UNMAPPED" };
+    await expect(service.createBatch(storeId, [key])).rejects.toThrow("人工风险确认");
+    service.approveRiskOrder(storeId, "10000001");
+    const before = await service.scan(storeId);
+    const orders = before.groups.flatMap((group) => group.orders).filter((order) => order.postingNumber === postingNumber);
+    expect(orders.filter((order) => order.selectedByDefault)).toEqual([
+      expect.objectContaining({ ...key, postingSkuCount: 2, postingPieceCount: 3, postingCanAdd: true, postingBlockReason: null }),
+    ]);
+    await expect(service.createBatch(storeId, [key, unmatched])).rejects.toThrow("当前不能加购");
+    const batch = await service.createBatch(storeId, [key]);
+    const result = await waitForBatch(service, batch.id);
+    expect(result.items).toEqual([expect.objectContaining({ sku_id: skuId, quantity: 1, status: "added" })]);
+    const remaining = (await service.scan(storeId)).groups.flatMap((group) => group.orders).filter((order) => order.postingNumber === postingNumber);
+    expect(remaining).toContainEqual(expect.objectContaining({ ...unmatched, state: "unmatched", selectedByDefault: false, postingCanAdd: false }));
+    expect(service.listFulfillmentPostings(storeId).find((posting) => posting.posting_number === postingNumber))
+      .toMatchObject({ added_sku_count: 1, can_prepare: false });
+    await expect(service.createBatch(storeId, [key])).rejects.toThrow("暂停加购");
+    expect(metrics.addClickCount()).toBe(1);
+  });
+
+  it.each(["uncertain", "adding"])("keeps a %s sibling blocking even after approval", async (state) => {
+    const { database, service, metrics } = fixture();
+    database.prepare("INSERT INTO posting_items (posting_id,offer_id,name,quantity) VALUES (?,?,?,?)")
+      .run("p1", "UNMAPPED", "Missing sibling", 1);
+    const postingNumber = "10000001-part-1";
+    database.prepare("INSERT INTO stock_prep_order_states (store_id,posting_number,offer_id,state,updated_at_ms) VALUES (?,?,?,?,?)")
+      .run(storeId, postingNumber, "UNMAPPED", state, Date.now());
+    service.approveRiskOrder(storeId, "10000001");
+    await expect(service.createBatch(storeId, [{ postingNumber, offerId: "1645-2-XXL" }]))
+      .rejects.toThrow(state === "uncertain" ? "待核实" : "正在加购");
+    expect(metrics.addClickCount()).toBe(0);
+  });
+
+  it("allows manual procurement of an unmapped sibling without blocking the matched item", async () => {
     const { database, service } = fixture();
     database.prepare("INSERT INTO posting_items (posting_id,offer_id,name,quantity) VALUES (?,?,?,?)")
       .run("p1", "UNMAPPED", "Missing sibling", 1);
@@ -479,10 +518,8 @@ describe("StockPrepService", () => {
 
     const before = await service.scan(storeId);
     const mapped = before.groups.find((group) => group.offerId === "1645-2-XXL")!.orders.find((order) => order.postingNumber === "10000001-part-1")!;
-    const unmatched = before.groups.find((group) => group.offerId === "UNMAPPED")!.orders[0]!;
-    expect(mapped).toMatchObject({ postingSkuCount: 2, postingPieceCount: 2, postingCanAdd: false, selectedByDefault: false });
-    expect(mapped.postingBlockReason).toContain("UNMAPPED");
-    await expect(service.createBatch(storeId, [{ postingNumber: mapped.postingNumber, offerId: mapped.offerId }])).rejects.toThrow("暂停加购");
+    const unmatched = before.groups.find((group) => group.offerId === "UNMAPPED")!.orders.find((order) => order.postingNumber === mapped.postingNumber)!;
+    expect(mapped).toMatchObject({ postingSkuCount: 2, postingPieceCount: 2, postingCanAdd: true, selectedByDefault: true });
 
     await expect(service.markOrdersAdded(storeId, [{ postingNumber: unmatched.postingNumber, offerId: unmatched.offerId }])).rejects.toThrow("不能人工标记已加购");
     await expect(service.markUnmatchedOrdersAdded(storeId, [{ postingNumber: unmatched.postingNumber, offerId: unmatched.offerId }], "1688手动采购")).resolves.toBe(1);
@@ -493,7 +530,7 @@ describe("StockPrepService", () => {
       .toMatchObject({ postingCanAdd: true, postingBlockReason: null });
   });
 
-  it("rejects a partially selected posting even when every SKU has a valid mapping", async () => {
+  it("submits both mapped SKUs together after approval and rejects partial selection", async () => {
     const secondSkuId = "6103279203999";
     const { database, service } = fixture([
       ["1645-2-XXL", offerUrl, skuId],
@@ -508,7 +545,14 @@ describe("StockPrepService", () => {
     expect(postingOrders.every((order) => order.postingCanAdd)).toBe(true);
 
     await expect(service.createBatch(storeId, [{ postingNumber: postingOrders[0]!.postingNumber, offerId: postingOrders[0]!.offerId }]))
-      .rejects.toThrow("必须整单加购");
+      .rejects.toThrow("必须一起加购所有已匹配");
+    const batch = await service.createBatch(storeId, postingOrders.map(({ postingNumber, offerId }) => ({ postingNumber, offerId })));
+    const result = await waitForBatch(service, batch.id);
+    expect(result.items).toHaveLength(2);
+    expect(result.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sku_id: skuId, quantity: 1, status: "added" }),
+      expect.objectContaining({ sku_id: secondSkuId, quantity: 1, status: "added" }),
+    ]));
   });
 
   it("requires manual confirmation for every order with multiple pieces", async () => {

@@ -296,6 +296,41 @@ describe("StockPrepPage", () => {
     expect(confirm).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("previews only matched siblings after approval (second mapped: %s)", async (secondMapped) => {
+    vi.mocked(api.fetchStores).mockResolvedValue([{ id: "store-1", name: "YOGOLD", platform: "ozon", enabled: true } as StoreView]);
+    vi.mocked(api.fetchStockPrepState).mockResolvedValue({ source: { url: "https://feishu/base" }, latestBatch: null, connection: {} as api.StockPrepConnection, lastOrderSyncAt: null });
+    vi.mocked(api.approveStockPrepRiskOrder).mockResolvedValue({ approved: true });
+    const postingNumber = "12345678-order-1";
+    const groups = ["A", "B"].map((offerId): api.StockPrepGroup => {
+      const mapped = offerId === "A" || secondMapped;
+      const state = mapped ? "pending" : "unmatched";
+      const error = mapped ? null : "飞书未找到该货号";
+      return {
+        offerId, offerUrl: mapped ? "https://detail.1688.com/offer/1.html" : null, skuId: mapped ? "1688-" + offerId : null,
+        imageUrl: null, status: state, quantity: 1, error,
+        orders: [{ postingNumber, buyerPrefix: "12345678", offerId, productName: offerId, quantity: 1, imageUrl: null,
+          riskLevel: "review", approved: false, state, error, selectedByDefault: false, postingCanAdd: false, postingSkuCount: 2 }],
+      };
+    });
+    vi.mocked(api.scanStockPrep).mockResolvedValue({ storeId: "store-1", groups });
+    vi.mocked(api.createStockPrepBatch).mockResolvedValue({ id: "batch-approval", status: "queued" });
+    vi.mocked(api.fetchStockPrepBatch).mockResolvedValue({ id: "batch-approval", status: "queued", total_count: secondMapped ? 2 : 1, completed_count: 0, progress: null, items: [] });
+    vi.mocked(api.fetchStockPrepConnection).mockResolvedValue({
+      platform: "darwin", configuredStoreCount: 1, browserBridge: { ready: true, message: "connected" }, dropshipSuppliers: [],
+      feishu: { connected: true, profile: "test", userName: "test", message: "ok", appIdConfigured: false, appSecretConfigured: false, authorization: null },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "人工放行" }));
+    await screen.findByText(/已人工放行，已匹配/);
+    fireEvent.click(screen.getByRole("button", { name: "待采购 · 1 单 · 2 件" }));
+    fireEvent.click(screen.getByRole("button", { name: secondMapped ? "加入采购车 (2)" : "加入采购车 (1)" }));
+    const dialog = screen.getByRole("dialog", { name: "确认加入 1688 采购车" });
+    expect(Boolean(within(dialog).queryByText(/未匹配的 1 条明细/))).toBe(!secondMapped);
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认启动加购" }));
+    const expected = (secondMapped ? ["A", "B"] : ["A"]).map((offerId) => ({ postingNumber, offerId }));
+    await waitFor(() => expect(api.createStockPrepBatch).toHaveBeenCalledWith("store-1", expected));
+  });
+
   it("requires an explicit approval before a multi-item order can be selected", async () => {
     vi.mocked(api.fetchStores).mockResolvedValue([{ id: "store-1", name: "YOGOLD", platform: "ozon", enabled: true } as StoreView]);
     vi.mocked(api.fetchStockPrepConnection).mockResolvedValue({ platform: "darwin", feishu: { connected: true, profile: "ozon-team-wiki", userName: "刘建伟", message: "ok", appIdConfigured: false, appSecretConfigured: false, authorization: null }, configuredStoreCount: 1, browserBridge: { ready: true, message: "connected" }, dropshipSuppliers: [] });
