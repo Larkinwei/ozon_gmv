@@ -132,3 +132,35 @@ it("returns from the top of the form, edits without a new file and confirms dele
   expect(buyerMessages.control).not.toHaveBeenCalled();
   client.clear();
 });
+
+it.each(["paused", "completed"] as const)("confirms timeout-only sends separately for a %s task", async status => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.mocked(buyerMessages.list).mockResolvedValue([{
+    ...noTime, id: "task", revision: 7, storeId: "1", name: "回访", storeName: "Mock", status, mode: "send",
+    createdAt: Date.now(), pending: status === "paused" ? 186 : 0, total: 321, checked: 0, sending: 0,
+    sent: status === "paused" ? 85 : 271, skipped: 49, timedOut: 42, unknown: 1, duplicates: 0, note: "",
+  }]);
+  vi.mocked(buyerMessages.detail).mockResolvedValue({ count: 0, message: "重试正文", items: [] });
+  vi.mocked(buyerMessages.control).mockResolvedValue({ ok: true });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  render(<QueryClientProvider client={client}><BuyerMessagesPage /></QueryClientProvider>);
+  await screen.findByText("重试正文");
+  fireEvent.change(screen.getByLabelText("筛选状态"), { target: { value: "timedOut" } });
+  await waitFor(() => expect(buyerMessages.detail).toHaveBeenCalledWith("task", 1, "timedOut"));
+  const retry = screen.getByRole("button", { name: /批量重试超时订单/ });
+  await waitFor(() => expect(retry).toBeEnabled());
+  if (status === "paused") {
+    fireEvent.click(screen.getByText("继续发送"));
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("最多还会联系 228 位买家。包含 42 笔查询超时订单"));
+  } else {
+    expect(screen.queryByText("继续发送")).toBeNull();
+  }
+  fireEvent.click(retry);
+  expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("最多还会联系 42 位买家。仅重试"));
+  expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("重试正文"));
+  expect(buyerMessages.control).not.toHaveBeenCalled();
+  confirm.mockReturnValueOnce(true);
+  fireEvent.click(retry);
+  await waitFor(() => expect(buyerMessages.control).toHaveBeenCalledExactlyOnceWith("task", 7, "retrySend"));
+  client.clear();
+});

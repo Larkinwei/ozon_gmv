@@ -39,4 +39,5 @@ export interface BuyerMessageDetail {
   count: number;
 }
 
-export type BuyerMessageAction = "check" | "recheck" | "send" | "pause";
+export const buyerMessageActions = ["check", "recheck", "send", "retrySend", "pause"] as const;
+export type BuyerMessageAction = typeof buyerMessageActions[number];

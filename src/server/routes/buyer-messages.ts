@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
+import { buyerMessageActions } from "../../shared/buyer-messages";
 import type { StoresRepository } from "../db/stores-repository";
 import { requireSession } from "../security/session";
 import { readRecipients } from "../services/buyer-message-import";
@@ -26,7 +27,7 @@ export function registerBuyerMessageRoutes(app: FastifyInstance, service: BuyerM
     const { id } = params.parse(request.params);
     const query = z.object({
       page: z.coerce.number().int().min(1).max(500),
-      filter: z.enum(["", "pending", "checked", "sent", "sending", "skipped", "unknown", "unmatched"]),
+      filter: z.enum(["", "pending", "checked", "sent", "sending", "skipped", "unknown", "unmatched", "timedOut"]),
     }).parse(request.query);
     return service.detail(id, query.page, query.filter) ?? reply.code(404).send({ message: "任务不存在" });
   });
@@ -87,7 +88,7 @@ export function registerBuyerMessageRoutes(app: FastifyInstance, service: BuyerM
   app.post(base + "/:id", auth, async (request, reply) => {
     const { id } = params.parse(request.params);
     if (!current(request, id)) return reply.code(409).send(stale);
-    const { action } = z.object({ action: z.enum(["check", "recheck", "send", "pause"]) }).parse(request.body);
+    const { action } = z.object({ action: z.enum(buyerMessageActions) }).parse(request.body);
     try {
       service.control(id, action);
       return { ok: true };

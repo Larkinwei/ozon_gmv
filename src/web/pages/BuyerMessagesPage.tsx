@@ -143,16 +143,21 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
     const warning = task.sent || task.unknown ? "已发送的消息不会撤回，系统仍保留防重发所需的记录。" : "";
     if (window.confirm(`删除「${task.name}」及其 ${task.total} 条买家明细？此操作不可撤销。${warning}`)) remove.mutate();
   }
-  const canRecheck = task.pending === 0 && task.timedOut > 0;
-  const remaining = task.pending + task.checked;
+  const hasTimeouts = task.timedOut > 0;
+  const remaining = task.pending + task.checked + task.timedOut;
+  const continuing = task.mode === "send" || task.sent > 0 || task.unknown > 0;
   const done = task.sent + task.skipped + task.unknown + (task.mode === "check" ? task.checked : 0);
   const locked = busy || remove.isPending || action.isPending || !detail.data || !!detail.error;
-  function send() {
+  function send(operation: "send" | "retrySend") {
     if (!detail.data || locked) return;
+    const retryOnly = operation === "retrySend";
+    const scope = retryOnly ? "仅重试查询超时的订单，匹配并通过查重后实际发送。其他买家不受影响。"
+      : hasTimeouts ? `包含 ${task.timedOut} 笔查询超时订单，每笔重试一次。` : "";
+    const count = retryOnly ? task.timedOut : remaining;
     const confirmed = window.confirm(
-      `确认通过 ${task.storeName} 实际发送？\n\n任务「${task.name}」最多还会联系 ${remaining} 位买家，已发送和待核实记录不会重发。发现异常时，最多可能有 ${maxBuyerReceipts} 条消息已发出但尚未核实。请确认符合平台沟通规则。\n\n${detail.data.message}`
+      `确认通过 ${task.storeName} 实际发送？\n\n任务「${task.name}」最多还会联系 ${count} 位买家。${scope}已发送和待核实记录不会重发。发现异常时，最多可能有 ${maxBuyerReceipts} 条消息已发出但尚未核实。请确认符合平台沟通规则。\n\n${detail.data.message}`
     );
-    if (confirmed) action.mutate("send");
+    if (confirmed) action.mutate(operation);
   }
   return (
     <div className="bm-stack">
@@ -185,22 +190,35 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
         </div>
         {detail.data && <details open={task.status === "draft"}><summary>消息正文</summary><div className="bm-message">{detail.data.message}</div></details>}
         {!running && task.status !== "completed" && <p>预检可选。最多用 3 个标签页并行检查，先查完的先处理。消息逐条点击发送，另用 1 个常驻聊天页核对，最多 {maxBuyerReceipts} 条等待核对。</p>}
-        {task.timedOut > 0 && task.status !== "completed" && <p role="status">有 {task.timedOut} 笔查询超时，无法确定订单是否存在。请保持 Lotmi 工作窗口可见，检查结束后可仅复查超时记录。</p>}
-        {task.status !== "completed" && <div className="bm-line">
-          {running ? (
+        {hasTimeouts && <p role="status">
+          有 {task.timedOut} 笔查询超时，尚未点击发送。请保持 Lotmi 工作窗口可见。
+          {!running && task.status !== "completed" && "开始或继续发送时会一并重试，每笔一次。"}
+        </p>}
+        {running ? (
+          <div className="bm-line">
             <button className="secondary-button" disabled={task.status === "pausing" || action.isPending} onClick={() => action.mutate("pause")}>
               <Pause size={16} />{task.status === "pausing" ? "等待检查和回执核对结束…" : "暂停"}
             </button>
-          ) : <>
-            <button className="secondary-button" disabled={locked || (!task.pending && !canRecheck)}
-              onClick={() => action.mutate(canRecheck ? "recheck" : "check")}>
-              <ScanSearch size={16} />{canRecheck ? "复查超时订单（不发送）" : "只检查不发送"}
+          </div>
+        ) : <>
+          {task.status !== "completed" && <div className="bm-line">
+            {task.pending > 0 && <button className="secondary-button" disabled={locked} onClick={() => action.mutate("check")}>
+              <ScanSearch size={16} />只检查不发送
+            </button>}
+            <button className="primary-button" disabled={locked || !remaining} onClick={() => send("send")}>
+              <Send size={16} />{continuing ? "继续发送" : "开始发送"}
             </button>
-            <button className="primary-button" disabled={locked || !remaining} onClick={send}>
-              <Send size={16} />{task.mode === "send" ? "继续发送" : "开始发送"}
+          </div>}
+          {hasTimeouts && <div className="bm-line">
+            <button className="secondary-button" disabled={locked} onClick={() => action.mutate("recheck")}>
+              <ScanSearch size={16} />复查超时订单（不发送）
             </button>
-          </>}
-        </div>}
+            <button className="secondary-button" disabled={locked} onClick={() => send("retrySend")}>
+              <Send size={16} />批量重试超时订单（{task.timedOut} 笔）
+            </button>
+            <p>批量重试仅处理查询超时的订单，匹配并通过查重后会实际发送。</p>
+          </div>}
+        </>}
         {remove.error && <div role="alert">{remove.error.message}</div>}
         {(detail.error || action.error) && <div role="alert">{detail.error?.message ?? action.error?.message}</div>}
         {task.unknown > 0 && <p role="alert">请在卖家后台核对待核实记录。系统不会自动重发。</p>}
@@ -211,6 +229,7 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
           <label className="field"><select aria-label="筛选状态" value={filter} onChange={event => { setFilter(event.target.value); setPage(1); }}>
             <option value="">全部状态</option>
             <option value="unmatched">订单未匹配</option>
+            <option value="timedOut">查询超时</option>
             {Object.entries(itemLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
         </div>

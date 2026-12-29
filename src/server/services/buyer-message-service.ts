@@ -5,7 +5,9 @@ import type { AppDatabase } from "../db/database";
 import { OpenCliMessageBrowser, type MessageBrowser, type MessageTarget, type PendingReceipt } from "./buyer-message-browser";
 import type { Recipient } from "./buyer-message-import";
 
+const clickedNote = "已点击，等待核对";
 const timeoutNote = "超时未匹配订单与买家会话";
+const timeoutCondition = "i.status='skipped' AND i.unmatched=1 AND i.note=@timeoutNote";
 
 interface TaskInput {
   storeId: string;
@@ -43,6 +45,8 @@ export class BuyerMessageService {
   }
 
   private finish(id: string, status: "paused" | "completed", note: string, endedAt: number | null) {
+    // 暂停或进程中断时，尚未处理的重试行仍归回原来的超时名单。
+    this.db.prepare("UPDATE buyer_message_items SET status='skipped' WHERE task_id=? AND status='pending' AND unmatched=1").run(id);
     this.db.prepare(`UPDATE buyer_message_tasks SET status=@status,note=@note,started_at=NULL,
       check_ms=check_ms+CASE WHEN mode='check' THEN MAX(0,COALESCE(@endedAt-started_at,0)) ELSE 0 END,
       send_ms=send_ms+CASE WHEN mode='send' THEN MAX(0,COALESCE(@endedAt-started_at,0)) ELSE 0 END
@@ -117,24 +121,26 @@ export class BuyerMessageService {
   }
 
   list(): BuyerMessageTask[] {
-    return this.db.prepare<[string], BuyerMessageTask>(`SELECT t.id,t.revision,t.name,t.store_id storeId,t.store_name storeName,
+    return this.db.prepare<{ timeoutNote: string }, BuyerMessageTask>(`SELECT t.id,t.revision,t.name,t.store_id storeId,t.store_name storeName,
       t.status,t.mode,t.created_at createdAt,t.started_at startedAt,t.check_ms checkMs,t.send_ms sendMs,
       t.duplicates,t.note, COUNT(*) total,
       SUM(i.status='pending') pending, SUM(i.status='checked') checked,
-      SUM(i.status='skipped' AND i.unmatched=1 AND i.note=?) timedOut,
+      SUM(${timeoutCondition}) timedOut,
       SUM(i.status='sending') sending, SUM(i.status='sent') sent, SUM(i.status='skipped') skipped, SUM(i.status='unknown') unknown
       FROM buyer_message_tasks t JOIN buyer_message_items i ON i.task_id=t.id
-      GROUP BY t.id ORDER BY t.created_at DESC, t.rowid DESC`).all(timeoutNote);
+      GROUP BY t.id ORDER BY t.created_at DESC, t.rowid DESC`).all({ timeoutNote });
   }
 
   detail(id: string, page: number, filter: string): BuyerMessageDetail | null {
     const task = this.db.prepare<[string], { message: string }>("SELECT message FROM buyer_message_tasks WHERE id=?").get(id);
     if (!task) return null;
-    const where = "FROM buyer_message_items WHERE task_id=@id AND (@filter='' OR status=@filter OR (@filter='unmatched' AND unmatched=1))";
-    const count = this.db.prepare<{ filter: string; id: string }, { n: number }>("SELECT COUNT(*) n " + where).get({id, filter})!.n;
-    const items = this.db.prepare<{ id: string; filter: string; offset: number }, BuyerMessageItem>(
+    const where = `FROM buyer_message_items i WHERE task_id=@id AND (@filter='' OR status=@filter
+      OR (@filter='unmatched' AND unmatched=1 AND status='skipped') OR (@filter='timedOut' AND ${timeoutCondition}))`;
+    const params = { id, filter, timeoutNote };
+    const count = this.db.prepare<typeof params, { n: number }>("SELECT COUNT(*) n " + where).get(params)!.n;
+    const items = this.db.prepare<typeof params & { offset: number }, BuyerMessageItem>(
       `SELECT row_no row, posting,buyer,status,note,updated_at updatedAt ${where} ORDER BY row_no LIMIT 100 OFFSET @offset`
-    ).all({id, filter, offset: (page - 1) * 100});
+    ).all({ ...params, offset: (page - 1) * 100 });
     return { ...task, count, items };
   }
 
@@ -156,21 +162,24 @@ export class BuyerMessageService {
     const job = this.db.prepare<[string], Job>(`SELECT t.id,t.name,t.message,t.message_hash messageHash,t.status,
       t.store_name storeName,t.store_id storeId FROM buyer_message_tasks t JOIN stores s ON s.id=t.store_id
       WHERE t.id=? AND s.platform='ozon' AND s.enabled=1 AND s.name=t.store_name`).get(id);
-    if (!job || !["draft", "paused"].includes(job.status)) throw new Error("请核对任务状态、店铺名称和启用状态");
-    const mode = action === "send" ? "send" : "check";
+    const retryOnly = action === "recheck" || action === "retrySend";
+    if (!job || job.status === "running" || job.status === "pausing" || (job.status === "completed" && !retryOnly)) {
+      throw new Error("请核对任务状态、店铺名称和启用状态");
+    }
+    const mode = action === "send" || action === "retrySend" ? "send" : "check";
     this.db.transaction(() => {
-      if (action === "recheck") {
-        // 只恢复查询超时的行，明确缺单、人工排除、重复、已发送和待核实记录均不动。
-        const reset = this.db.prepare(`UPDATE buyer_message_items SET status='pending',unmatched=0,note='',updated_at=NULL
-          WHERE task_id=? AND status='skipped' AND unmatched=1 AND note=?
-          AND NOT EXISTS (SELECT 1 FROM buyer_message_items WHERE task_id=? AND status='pending')`)
-          .run(id, timeoutNote, id);
-        if (!reset.changes) throw new Error("请完成当前检查后再复查超时记录");
-        this.db.prepare("UPDATE buyer_message_tasks SET revision=revision+1 WHERE id=?").run(id);
+      // 启动时仅选取一次，保留 unmatched 区分重试行和普通待处理行。
+      if (retryOnly || mode === "send") {
+        const reset = this.db.prepare(`UPDATE buyer_message_items AS i SET status='pending'
+          WHERE task_id=@id AND ${timeoutCondition}`).run({ id, timeoutNote });
+        if (retryOnly && !reset.changes) throw new Error("没有可重试的查询超时订单，请刷新任务");
       }
-      this.db.prepare("UPDATE buyer_message_tasks SET status='running', mode=?, started_at=?, note='' WHERE id=?").run(mode, Date.now(), id);
+      let note = "";
+      if (retryOnly) note = mode === "send" ? "仅重试超时订单并发送" : "仅复查超时订单，不发送";
+      this.db.prepare("UPDATE buyer_message_tasks SET status='running',revision=revision+1,mode=?,started_at=?,note=? WHERE id=?")
+        .run(mode, Date.now(), note, id);
     })();
-    this.active = this.process(job, mode).finally(() => { delete this.active; });
+    this.active = this.process(job, mode, retryOnly).finally(() => { delete this.active; });
   }
 
   async stop() {
@@ -182,18 +191,21 @@ export class BuyerMessageService {
     await this.active;
   }
 
-  private async process(job: Job, mode: "send" | "check") {
+  private async process(job: Job, mode: "send" | "check", retryOnly: boolean) {
     const running = this.db.prepare(`SELECT 1 FROM buyer_message_tasks t JOIN stores s ON s.id=t.store_id
       WHERE t.id=? AND t.status='running' AND s.enabled=1 AND s.name=t.store_name AND s.platform='ozon'`);
+    let eligible = mode === "check" ? "status='pending'" : "status IN ('pending','checked')";
+    if (retryOnly) eligible = "status='pending' AND unmatched=1";
     const next = this.db.prepare<[string,number], Recipient>(`SELECT row_no row,posting,buyer FROM buyer_message_items
-      WHERE task_id=? AND row_no>? AND status IN (${mode === "check" ? "'pending'" : "'pending','checked'"})
+      WHERE task_id=? AND row_no>? AND ${eligible}
       ORDER BY row_no LIMIT 1`);
     const previous = this.db.prepare(`SELECT 1 FROM buyer_message_items i JOIN buyer_message_tasks t ON i.task_id=t.id
       WHERE i.buyer=@buyer AND t.store_id=@store AND t.message_hash=@hash AND i.status IN ('sent','sending','unknown')
       UNION ALL SELECT 1 FROM buyer_message_deleted_receipts WHERE buyer=@buyer AND store_id=@store AND message_hash=@hash LIMIT 1`);
-    const update = this.db.prepare("UPDATE buyer_message_items SET status=?,note=?,updated_at=? WHERE task_id=? AND row_no=?");
+    const update = this.db.prepare("UPDATE buyer_message_items SET status=?,note=?,updated_at=?,unmatched=0 WHERE task_id=? AND row_no=?");
     // 点击后保存会话 ID，工作标签可直接检查下一位买家。
-    const browsers = Array.from({ length: 3 }, () => this.createBrowser());
+    // 单独重试时减少页面切换，避免多个慢查询同时争用前台标签。
+    const browsers = Array.from({ length: retryOnly ? 1 : 3 }, () => this.createBrowser());
     const verifier = mode === "send" ? this.createBrowser() : null;
     const receipts: PendingReceipt[] = [];
     let checking: Promise<void> | undefined;
@@ -270,7 +282,7 @@ export class BuyerMessageService {
           record("sending", "正在发送");
           const sent = await browser.send(target);
           if (typeof sent !== "string") {
-            record("sending", "已点击，等待核对");
+            record("sending", clickedNote);
             receipts.push({ ...target, chat: sent.chat, clickedAt: Date.now() });
             preload(browser);
             continue;
@@ -292,7 +304,11 @@ export class BuyerMessageService {
         preload(browser);
       }
       if (canRun()) {
-        if (mode === "send") {
+        const remaining = retryOnly && this.db.prepare(`SELECT 1 FROM buyer_message_items
+          WHERE task_id=? AND status IN ('pending','checked') LIMIT 1`).get(job.id);
+        if (mode === "send" && remaining) {
+          note = "本轮超时订单重试结束，其他买家尚未处理，可继续发送";
+        } else if (mode === "send") {
           status = "completed";
           note = "已处理全部名单，请核对跳过和待核实记录";
         } else note = "检查完毕，本次检查未发送消息";
@@ -308,8 +324,10 @@ export class BuyerMessageService {
       await checking;
       while (receipts.length) await verifyNext();
       const uncertain = this.db.prepare<[string, number, string], { row: number }>(`UPDATE buyer_message_items
-        SET status='unknown',note=?,updated_at=? WHERE task_id=? AND status='sending' RETURNING row_no row`)
-        .all("结果不明，不会自动重发", Date.now(), job.id);
+        SET status='unknown',note=CASE WHEN note=? THEN '已点击发送，回执未确认，不会自动重发'
+          ELSE '发送操作中断，无法确认是否已点击，不会自动重发' END,updated_at=?
+        WHERE task_id=? AND status='sending' RETURNING row_no row`)
+        .all(clickedNote, Date.now(), job.id);
       if (uncertain.length) {
         status = "paused";
         note = `第 ${uncertain.map(item => item.row).join("、")} 行发送结果待核实，请查看后台聊天记录`;

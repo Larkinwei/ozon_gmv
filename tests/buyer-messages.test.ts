@@ -205,6 +205,89 @@ describe("buyer message queue", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("resumes the 321-buyer task including each timeout once and never replays an uncertain click", async () => {
+    const { id } = service.create({ ...input, recipients: Array.from({ length: 321 }, (_, i) =>
+      ({ row: i + 2, buyer: String(i + 10), posting: (i + 10) + "-0001-1" })) });
+    inspect.mockImplementation(async ({ row }) => {
+      if (row <= 43) return "unmatched";
+      if (row <= 50) return "missing";
+      return "ready";
+    });
+    send.mockImplementation(async ({ row }) => {
+      if (row === 136) throw new Error("click timeout");
+      return { chat: "chat-" + row };
+    });
+    service.control(id, "send");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 186, sent: 85, skipped: 49, timedOut: 42, unknown: 1 });
+    expect(service.detail(id, 1, "timedOut")?.count).toBe(42);
+    inspect.mockClear().mockImplementation(async ({ row }) => row === 2 ? "unmatched" : "ready");
+    send.mockClear();
+    service.control(id, "send");
+    await service.idle();
+    expect(inspect).toHaveBeenCalledTimes(228);
+    expect(send).toHaveBeenCalledTimes(227);
+    expect(inspect.mock.calls.every(([item]) => item.row <= 43 || item.row > 136)).toBe(true);
+    expect(service.list()[0]).toMatchObject({ status: "completed", timedOut: 1, sent: 312, skipped: 8, unknown: 1 });
+    expect(service.detail(id, 1, "unknown")?.items[0]).toMatchObject({ row: 136, note: expect.stringContaining("无法确认是否已点击") });
+    expect(service.detail(id, 1, "unmatched")?.count).toBe(8);
+  });
+
+  it.each(["recheck", "retrySend"] as const)("runs %s only on timed-out rows while pending buyers remain", async action => {
+    const { id } = service.create(input);
+    inspect.mockResolvedValueOnce("unmatched");
+    service.control(id, "check");
+    await service.idle();
+    context.database.prepare("UPDATE buyer_message_items SET status='pending',note='' WHERE row_no=3").run();
+    inspect.mockClear();
+    service.control(id, action);
+    await service.idle();
+    expect(inspect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ row: 2 }));
+    expect(send).toHaveBeenCalledTimes(action === "retrySend" ? 1 : 0);
+    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 1, timedOut: 0, sent: action === "retrySend" ? 1 : 0 });
+    expect(service.detail(id, 1, "unmatched")?.count).toBe(0);
+    expect(() => service.control(id, action)).toThrow();
+  });
+
+  it("retries a completed job once per request and keeps unprocessed timeouts after a pause", async () => {
+    const { id } = service.create(input);
+    inspect.mockResolvedValue("unmatched");
+    service.control(id, "send");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "completed", timedOut: 2 });
+    service.control(id, "retrySend");
+    service.control(id, "pause");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "paused", timedOut: 2, pending: 0 });
+    inspect.mockResolvedValueOnce("duplicate");
+    service.control(id, "retrySend");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "completed", timedOut: 1 });
+    expect(send).not.toHaveBeenCalled();
+    inspect.mockResolvedValue("ready");
+    service.control(id, "retrySend");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "completed", timedOut: 0, sent: 1 });
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ row: 3 }));
+  });
+
+  it("keeps old timeouts retryable after restart but protects any click without a receipt", async () => {
+    const { id } = service.create(input);
+    context.database.prepare("UPDATE buyer_message_tasks SET status='running',mode='send',started_at=?").run(Date.now());
+    context.database.prepare("UPDATE buyer_message_items SET unmatched=1,note='超时未匹配订单与买家会话'").run();
+    service = new BuyerMessageService(context.database, browser);
+    expect(service.list()[0]).toMatchObject({ status: "paused", timedOut: 2, pending: 0 });
+    verify.mockRejectedValueOnce(new Error("receipt lost"));
+    service.control(id, "retrySend");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "paused", unknown: 1, timedOut: 1 });
+    expect(service.detail(id, 1, "unknown")?.items[0]?.note).toContain("回执未确认");
+    service.control(id, "retrySend");
+    await service.idle();
+    expect(send.mock.calls.map(([item]) => item.row)).toEqual([2, 3]);
+    expect(service.list()[0]).toMatchObject({ status: "completed", unknown: 1, sent: 1, timedOut: 0 });
+  });
+
   it("preserves manual exclusions on edit and resets only content-dependent results", async () => {
     const { id } = service.create(input);
     service.skip(id, 2);
