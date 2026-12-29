@@ -34,6 +34,7 @@ describe("OperationsCenterLayout", () => {
     expect(screen.getByRole("link", { name: "运营中心" })).toHaveAttribute("href", "/operations");
     expect(screen.getByRole("link", { name: "店铺管理" })).toHaveAttribute("href", "/stores");
     expect(screen.getByRole("link", { name: "本机设置" })).toHaveAttribute("href", "/settings");
+    expect(screen.getByRole("link", { name: "买家消息" })).toHaveAttribute("href", "/operations/buyer-messages");
     expect(screen.getByText("商品分析")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "选品分析" })).toHaveAttribute("href", "/operations/selection");
     expect(screen.getByRole("link", { name: "前台价格监控" })).toHaveAttribute("href", "/operations/storefront-prices");

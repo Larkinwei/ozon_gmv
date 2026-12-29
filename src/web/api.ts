@@ -107,6 +107,8 @@ import {
   demoStores,
 } from "./demo-data";
 
+import type { BuyerMessageAction, BuyerMessageDetail, BuyerMessageTask } from "../shared/buyer-messages";
+
 export const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === "true";
 let runtimeRole: RuntimeView["role"] = "admin";
 
@@ -1854,3 +1856,18 @@ async function waitForDemoChunk(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) throw new DOMException("The request was aborted", "AbortError");
   await new Promise((resolve) => window.setTimeout(resolve, 18));
 }
+
+export const buyerMessages = {
+  list: () => apiFetch<BuyerMessageTask[]>("/api/buyer-messages"),
+  detail: (id: string, page: number, filter: string) =>
+    apiFetch<BuyerMessageDetail>(`/api/buyer-messages/${id}?page=${page}&filter=${filter}`),
+  create: (body: FormData) => apiFetch<{ id: string }>("/api/buyer-messages", { method: "POST", body }),
+  edit: (id: string, revision: number, body: FormData) =>
+    apiFetch<{ id: string }>(`/api/buyer-messages/${id}?revision=${revision}`, { method: "PATCH", body }),
+  remove: (id: string, revision: number) =>
+    apiFetch<void>(`/api/buyer-messages/${id}?revision=${revision}`, { method: "DELETE" }),
+  skip: (id: string, revision: number, row: number) =>
+    apiFetch<{ ok: true }>(`/api/buyer-messages/${id}/skip?revision=${revision}`, { method: "POST", body: JSON.stringify({ row }) }),
+  control: (id: string, revision: number, action: BuyerMessageAction) =>
+    apiFetch<{ ok: true }>(`/api/buyer-messages/${id}?revision=${revision}`, { method: "POST", body: JSON.stringify({ action }) }),
+};

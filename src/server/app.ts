@@ -22,6 +22,8 @@ import { SettingsRepository } from "./db/settings-repository";
 import { StoresRepository } from "./db/stores-repository";
 import { WallboardPairingsRepository } from "./db/wallboard-pairings-repository";
 import type { DashboardEventBus } from "./realtime/event-bus";
+import { BuyerMessageService } from "./services/buyer-message-service";
+import { registerBuyerMessageRoutes } from "./routes/buyer-messages";
 import { registerAuthRoutes } from "./routes/auth";
 import { registerAiRoutes } from "./routes/ai";
 import { registerAgentPricingRoutes } from "./routes/agent-pricing";
@@ -238,6 +240,9 @@ export async function buildAdminApp(dependencies: AppDependencies): Promise<Fast
   registerStorefrontPriceRoutes(app, storefrontPrices, stores, resell, exchangeRate);
   const stockPrep = new StockPrepService(database, settings, config);
   registerStockPrepRoutes(app, stockPrep, stores, syncService);
+  const buyerMessages = new BuyerMessageService(database);
+  registerBuyerMessageRoutes(app, buyerMessages, stores);
+  app.addHook("onClose", async () => buyerMessages.stop());
   registerPerformanceAdsRoutes(app, performanceAds);
   registerFinanceRoutes(app, finance);
   if (exchangeRate) registerAgentPricingRoutes(app, exchangeRate);

@@ -1,4 +1,4 @@
-import { BarChart3, Bot, Calculator, ChevronDown, CircleDollarSign, ClipboardCheck, ClipboardList, Download, Menu, PackageCheck, PackagePlus, Workflow, Boxes, Share2, Tags, Megaphone, ShoppingCart } from "lucide-react";
+import { MessageSquareText, BarChart3, Bot, Calculator, ChevronDown, CircleDollarSign, ClipboardCheck, ClipboardList, Download, Menu, PackageCheck, PackagePlus, Workflow, Boxes, Share2, Tags, Megaphone, ShoppingCart } from "lucide-react";
 import { useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 
@@ -19,6 +19,10 @@ const operationsNavGroups: Array<{ label: string; items: OperationsNavLink[] }> 
       { label: "采购备货", to: "/operations/stock-prep", icon: ShoppingCart },
       { label: "选品分析", to: "/operations/selection", icon: BarChart3 },
     ],
+  },
+  {
+    label: "客户运营",
+    items: [{ label: "买家消息", to: "/operations/buyer-messages", icon: MessageSquareText }],
   },
   {
     label: "商品发布",
@@ -79,7 +83,7 @@ export default function OperationsCenterLayout(): React.JSX.Element {
           <div className="operations-center-sidebar-heading">
             <p className="eyebrow">OPERATIONS CENTER</p>
             <h2>运营中心</h2>
-            <p>集中处理商品分析与发布动作。</p>
+            <p>集中处理商品、买家与店铺运营。</p>
           </div>
           <nav className="operations-center-nav">
             {operationsNavGroups.map((group) => (
