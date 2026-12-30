@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import { Page } from "@jackwener/opencli/browser/page";
 import { z } from "zod";
 
+import { BeforeClickError, buyerMessageIssue } from "./buyer-message-errors";
 import type { Recipient } from "./buyer-message-import";
 
 const origin = "https://seller.lotmi-market.com";
 const result = z.object({
-  state: z.enum(["ready", "missing", "unmatched", "duplicate", "blocked", "clicked", "redirecting", "loading", "wait"]),
+  state: z.enum(["ready", "missing", "unmatched", "duplicate", "blocked", "clicked", "redirecting", "loading", "wait", "invalid"]),
   chat: z.string(),
   hidden: z.boolean().optional(),
+  reason: z.string().optional(),
 });
 
 export interface MessageTarget extends Recipient {
@@ -21,13 +23,15 @@ export interface PendingReceipt extends MessageTarget {
   clickedAt: number;
 }
 
-const receiptResult = z.object({ row: z.number().int(), confirmed: z.boolean() }).nullable();
+export const receiptBatchSize = 3;
+const receiptResult = z.object({ row: z.number().int(), confirmed: z.boolean() }).array().max(receiptBatchSize);
 
 type Inspection = "ready" | "duplicate" | "blocked" | "missing" | "unmatched";
 
 export interface MessageBrowser {
   inspect(target: MessageTarget): Promise<Inspection>;
   send(target: MessageTarget): Promise<{ chat: string } | "duplicate" | "blocked">;
+  verifyHistory(target: MessageTarget): Promise<boolean>;
   verify(batch: PendingReceipt[]): Promise<z.infer<typeof receiptResult>>;
   close(): Promise<unknown>;
 }
@@ -38,12 +42,11 @@ async function chatPage(target: MessageTarget, phase: "inspect" | "send", expect
   const chat = url.searchParams.get("id") ?? "";
   const lines = document.body?.innerText.split("\n").map(line => line.trim()) ?? [];
   const headerEnd = lines.indexOf("帮助中心");
-  if (url.origin !== "https://seller.lotmi-market.com" || url.pathname.includes("/signin") ||
-      (headerEnd > 0 && !lines.slice(0, headerEnd).includes(target.storeName))) {
-    throw new Error("请核对登录状态和店铺");
-  }
+  if (/\/(signin|login|auth)(\/|$)/i.test(url.pathname)) return { state: "invalid", chat, reason: "登录失效" };
+  if (url.origin !== "https://seller.lotmi-market.com") throw new Error("页面尚未就绪");
+  if (headerEnd > 0 && !lines.slice(0, headerEnd).includes(target.storeName)) return { state: "invalid", chat, reason: "店铺不匹配" };
   if (lines.some(line => /^(?:发送过于频繁|操作过于频繁|消息发送受限|已达到发送上限)/u.test(line))) {
-    throw new Error("平台限制发送");
+    return { state: "invalid", chat, reason: "平台限制发送" };
   }
   // 只检查非聊天页的独立提示，避免将买家发来的文字识别为缺单。
   if (phase === "inspect" && !document.querySelector("textarea") && !chat && lines.includes(target.storeName) &&
@@ -60,7 +63,7 @@ async function chatPage(target: MessageTarget, phase: "inspect" | "send", expect
       url.searchParams.get("group") !== "customers_v2" || !/^[\da-f-]{36}$/i.test(chat)) {
     return { state: "wait", chat };
   }
-  if (expectedChat && expectedChat !== chat) throw new Error("聊天会话已变化");
+  if (expectedChat && expectedChat !== chat) return { state: "invalid", chat, reason: "聊天会话已变化" };
   // 切换聊天时等待编辑器渲染，避免页面未就绪时误判。
   const deadline = Date.now() + 6000;
   while (phase !== "send" && !document.hidden && !document.querySelector("textarea") && Date.now() < deadline) {
@@ -96,24 +99,27 @@ async function chatPage(target: MessageTarget, phase: "inspect" | "send", expect
     const button = buttons[0];
     if (!button || buttons.length !== 1 || !button.getBoundingClientRect().width) return { state: "wait", chat };
     if (!pass) {
-      if (area.value) throw new Error("聊天中存在未发送草稿");
+      if (area.value) return { state: "invalid", chat, reason: "聊天中存在未发送草稿" };
       if (phase === "inspect") return { state: "ready", chat };
-      if (Date.now() >= expiresAt) throw new Error("发送操作已过期");
+      if (Date.now() >= expiresAt) return { state: "invalid", chat, reason: "发送操作已过期" };
       area.value = target.message;
       area.dispatchEvent(new Event("input", { bubbles: true }));
       await new Promise(resolve => setTimeout(resolve, 160));
       continue;
     }
     if (area.value !== target.message || button.disabled || button.getAttribute("aria-disabled") === "true") {
-      throw new Error("发送前正文或按钮状态异常");
+      return { state: "invalid", chat, reason: "发送前正文或按钮状态异常" };
     }
-    if (Date.now() >= expiresAt) throw new Error("发送操作已过期");
+    if (Date.now() >= expiresAt) return { state: "invalid", chat, reason: "发送操作已过期" };
     button.click();
     const sentBy = Date.now() + 8000;
     while (Date.now() < sentBy) {
       await new Promise(resolve => setTimeout(resolve, 250));
       if (!area.isConnected || location.href !== url.href) break;
-      if (/发送失败|重新发送|无法发送|发送过于频繁|消息发送受限/u.test(panel.innerText)) throw new Error("发送异常");
+      if (document.body.innerText.split("\n").some(line => /^(?:发送过于频繁|操作过于频繁|消息发送受限|已达到发送上限)/u.test(line.trim()))) {
+        throw new Error("平台限制发送");
+      }
+      if (/发送失败|重新发送|无法发送/u.test(panel.innerText)) throw new Error("发送异常");
       if (!area.value && panel.innerText.replace(/\s+/g, " ").includes(target.message.replace(/\s+/g, " "))) {
         return { state: "clicked", chat };
       }
@@ -133,8 +139,11 @@ async function receiptPage(batch: (Recipient & { chat: string })[], storeName: s
     checkStore() {
       const lines = document.body.innerText.split("\n");
       const end = lines.indexOf("帮助中心");
-      if (location.origin !== "https://seller.lotmi-market.com" || location.pathname !== "/app/messenger" ||
-          (end > 0 && !lines.slice(0, end).includes(storeName))) throw new Error("请核对登录状态和店铺");
+      if (/\/(signin|login|auth)(\/|$)/i.test(location.pathname)) throw new Error("登录失效");
+      if (location.origin !== "https://seller.lotmi-market.com" || location.pathname !== "/app/messenger") {
+        throw new Error("页面尚未就绪");
+      }
+      if (end > 0 && !lines.slice(0, end).includes(storeName)) throw new Error("店铺不匹配");
       if (lines.some(line => /^(?:发送过于频繁|操作过于频繁|消息发送受限|已达到发送上限)/u.test(line))) {
         throw new Error("平台限制发送");
       }
@@ -154,55 +163,68 @@ async function receiptPage(batch: (Recipient & { chat: string })[], storeName: s
     },
   };
   const message = page.normalize(text);
-  let target = direct ? first : undefined;
-  if (!direct) {
-    const until = Date.now() + 900;
-    do {
-      if (page.checkStore()) {
-        const rows = Array.from(document.querySelectorAll<HTMLElement>("[preview][deeplink]"));
-        for (const item of batch) {
-          const matches = rows.filter(row => new URL(row.getAttribute("deeplink")!, location.href).searchParams.get("id") === item.chat);
-          const row = matches[0];
-          if (!row || matches.length !== 1) continue;
-          const spans = Array.from(row.querySelectorAll("span"));
-          if (!spans.some(el => el.innerText.trim() === "ID " + item.buyer)) continue;
-          if (/发送失败|重新发送|无法发送/u.test(row.innerText)) return { row: item.row, confirmed: false };
+  const reader = {
+    async confirm(target: typeof first) {
+      const until = Date.now() + (direct ? 9000 : 2200);
+      const heading = "ID " + target.buyer + "\n买家\n";
+      do {
+        const params = new URL(location.href).searchParams;
+        if (page.checkStore() && params.get("id") === target.chat && params.get("group") === "customers_v2") {
+          const areas = document.querySelectorAll("textarea");
+          let panel = areas.length === 1 ? areas[0]!.parentElement : null;
+          while (panel && !panel.innerText.includes(heading)) panel = panel.parentElement;
+          if (panel && panel !== document.body && !panel.querySelector('input[placeholder="按消息搜索"]')) {
+            const messages = panel.querySelectorAll<HTMLElement>('[data-message-item][is-mine="mine"]');
+            for (const bubble of messages) {
+              const lines = bubble.innerText.split("\n");
+              const order = lines.findIndex(line => /^(货件\s*)?№/.test(line) &&
+                line.replace(/^(货件\s*)?№\s*/, "").replace(/[‐‑–]/g, "-").trim() === target.posting);
+              if (order < 0) continue;
+              if (/发送失败|重新发送|无法发送/u.test(bubble.innerText)) return false;
+              const body = lines.slice(order + 1).join("\n").replace(/\n\d{1,2}:\d{2}\s*$/, "");
+              if (page.normalize(body) === message) return true;
+            }
+          }
+        }
+        await page.changed(Math.min(250, Math.max(1, until - Date.now())));
+      } while (Date.now() < until);
+      return direct ? false : null;
+    },
+  };
+  if (direct) return [{ row: first.row, confirmed: await reader.confirm(first) }];
+  // 同一条 OpenCLI 命令中逐个切换会话，每次重新查找列表节点，避免引用切换前的 DOM。
+  const results = [];
+  const until = Date.now() + 900;
+  const remaining = new Set(batch);
+  while (remaining.size) {
+    let found = false;
+    if (page.checkStore()) {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>("[preview][deeplink]"));
+      for (const item of remaining) {
+        const matches = rows.filter(row => new URL(row.getAttribute("deeplink")!, location.href).searchParams.get("id") === item.chat);
+        const row = matches[0];
+        if (!row || matches.length !== 1) continue;
+        const spans = Array.from(row.querySelectorAll("span"));
+        if (!spans.some(el => el.innerText.trim() === "ID " + item.buyer)) continue;
+        if (/发送失败|重新发送|无法发送/u.test(row.innerText)) {
+          results.push({ row: item.row, confirmed: false });
+        } else {
           if (!spans.some(el => page.normalize(el.innerText) === message)) continue;
           if (document.querySelector("textarea")?.value) throw new Error("核对页存在未发送草稿");
           if (new URL(location.href).searchParams.get("id") !== item.chat) row.click();
-          target = item;
-          break;
+          const confirmed = await reader.confirm(item);
+          if (confirmed !== null) results.push({ row: item.row, confirmed });
         }
-      }
-      if (target) break;
-      await page.changed(Math.max(1, until - Date.now()));
-    } while (Date.now() < until);
-  }
-  if (!target) return null;
-  const until = Date.now() + (direct ? 9000 : 2200);
-  const heading = "ID " + target.buyer + "\n买家\n";
-  do {
-    const params = new URL(location.href).searchParams;
-    if (page.checkStore() && params.get("id") === target.chat && params.get("group") === "customers_v2") {
-      const areas = document.querySelectorAll("textarea");
-      let panel = areas.length === 1 ? areas[0]!.parentElement : null;
-      while (panel && !panel.innerText.includes(heading)) panel = panel.parentElement;
-      if (panel && panel !== document.body && !panel.querySelector('input[placeholder="按消息搜索"]')) {
-        const messages = panel.querySelectorAll<HTMLElement>('[data-message-item][is-mine="mine"]');
-        for (const bubble of messages) {
-          const lines = bubble.innerText.split("\n");
-          const order = lines.findIndex(line => /^(货件\s*)?№/.test(line) &&
-            line.replace(/^(货件\s*)?№\s*/, "").replace(/[‐‑–]/g, "-").trim() === target.posting);
-          if (order < 0) continue;
-          if (/发送失败|重新发送|无法发送/u.test(bubble.innerText)) return { row: target.row, confirmed: false };
-          const body = lines.slice(order + 1).join("\n").replace(/\n\d{1,2}:\d{2}\s*$/, "");
-          if (page.normalize(body) === message) return { row: target.row, confirmed: true };
-        }
+        remaining.delete(item);
+        found = true;
+        break;
       }
     }
-    await page.changed(Math.min(250, Math.max(1, until - Date.now())));
-  } while (Date.now() < until);
-  return direct ? { row: target.row, confirmed: false } : null;
+    if (found) continue;
+    if (results.length || Date.now() >= until) break;
+    await page.changed(Math.max(1, until - Date.now()));
+  }
+  return results;
 }
 
 // 每个标签独占一个 OpenCLI 会话，跨订单复用。最小化会导致 Lotmi 订单跳转停滞。
@@ -245,8 +267,13 @@ export class OpenCliMessageBrowser implements MessageBrowser {
     const started = Date.now();
     const deadline = started + 35000;
     const url = origin + "/app/postings/crossborder/redirect?to=customer-chat&postingNumber=" + encodeURIComponent(target.posting);
-    if (phase === "send") await this.select(deadline);
-    else await this.open(url, deadline);
+    if (phase === "send") {
+      try {
+        await this.select(deadline);
+      } catch (error) {
+        throw new BeforeClickError(error);
+      }
+    } else await this.open(url, deadline);
     const args = [target, phase, this.chat, deadline].map(value => JSON.stringify(value)).join(",");
     const script = `(${chatPage.toString()})(${args})`;
     let refreshed = false;
@@ -258,6 +285,10 @@ export class OpenCliMessageBrowser implements MessageBrowser {
       const value = await withinDeadline(deadline, () =>
         phase === "send" ? this.page.evaluateOnce(script) : this.page.evaluate(script));
       const response = result.parse(value);
+      if (response.state === "invalid") {
+        if (phase === "send") throw new BeforeClickError(response.reason);
+        throw new Error(response.reason);
+      }
       if (response.state !== "wait" && response.state !== "loading" && response.state !== "redirecting") return response;
       // 包含点击的命令永远只执行一次。
       if (phase === "send") break;
@@ -281,7 +312,7 @@ export class OpenCliMessageBrowser implements MessageBrowser {
       await new Promise(resolve => setTimeout(resolve, 450));
     } while (Date.now() < deadline);
     if (phase === "inspect") return { state: "unmatched" as const, chat: "" };
-    throw new Error("无法核对当前会话");
+    throw new BeforeClickError("无法核对当前会话");
   }
 
   async inspect(target: MessageTarget): Promise<Inspection> {
@@ -302,16 +333,39 @@ export class OpenCliMessageBrowser implements MessageBrowser {
           return "unmatched";
         }
       }
+      if (!buyerMessageIssue(error).pause) {
+        await this.close();
+        this.page = createPage();
+      }
       throw error;
     }
   }
 
   async send(target: MessageTarget) {
     if (!this.chat) throw new Error("请先检查会话");
-    const { state } = await this.read(target, "send");
-    if (state === "clicked") return { chat: this.chat };
-    if (state === "duplicate" || state === "blocked") return state;
-    throw new Error("点击状态未知");
+    try {
+      const { state } = await this.read(target, "send");
+      if (state === "clicked") return { chat: this.chat };
+      if (state === "duplicate" || state === "blocked") return state;
+      throw new Error("点击状态未知");
+    } catch (error) {
+      // OpenCLI 仅对这两种执行前错误保证页面脚本未运行。
+      if (error instanceof Error && "code" in error && (error.code === "attach_failed" || error.code === "tab_gone")) {
+        throw new BeforeClickError(error);
+      }
+      throw error;
+    }
+  }
+
+  async verifyHistory(target: MessageTarget) {
+    // 先按货件定位，再核对卖家气泡。同一会话里其他货件或买家的引用不能作为回执。
+    const { chat, state } = await this.read(target, "inspect");
+    if (!chat || state !== "duplicate") return false;
+    const { buyer, posting, row, storeName, message } = target;
+    const args = JSON.stringify([[{ row, buyer, posting, chat }], storeName, message, true]);
+    const value = await withinDeadline(Date.now() + 12000, () => this.page.evaluate(`(${receiptPage.toString()})(...${args})`));
+    const [receipt] = receiptResult.parse(value);
+    return receipt?.row === row && receipt.confirmed;
   }
 
   async verify(batch: PendingReceipt[]) {
@@ -325,13 +379,13 @@ export class OpenCliMessageBrowser implements MessageBrowser {
       await this.open(origin + "/app/messenger?group=customers_v2", deadline);
     }
     // 同一任务的正文只传一次。
-    const items = (direct ? [oldest] : batch).map(({ row, buyer, posting, chat }) => ({ row, buyer, posting, chat }));
+    const items = batch.slice(0, direct ? 1 : receiptBatchSize).map(({ row, buyer, posting, chat }) => ({ row, buyer, posting, chat }));
     const args = JSON.stringify([items, oldest.storeName, oldest.message, direct]);
     const script = `(${receiptPage.toString()})(...${args})`;
     const value = await withinDeadline(deadline, () => this.page.evaluate(script));
-    const receipt = receiptResult.parse(value);
-    if (!receipt && !direct) await this.select(deadline);
-    return receipt;
+    const results = receiptResult.parse(value);
+    if (!results.length && direct) throw new Error("未确认回执");
+    return results;
   }
 
   async close() {

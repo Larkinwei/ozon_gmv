@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, FileSpreadsheet, Pause, Pencil, Plus, ScanSearch, Send, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, FileSpreadsheet, Pause, Pencil, Plus, ScanSearch, Send, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { maxBuyerReceipts, type BuyerMessageAction, type BuyerMessageItem, type BuyerMessageTask } from "../../shared/buyer-messages";
@@ -8,7 +8,7 @@ import "./BuyerMessagesPage.css";
 
 const taskLabels = { draft: "待确认", running: "执行中", pausing: "暂停中", paused: "已暂停", completed: "已完成" };
 function taskLabel(task: BuyerMessageTask) {
-  if (task.mode === "check" && task.status === "paused" && task.pending === 0) return "预检完成";
+  if (task.mode === "check" && task.status === "paused" && task.pending === 0 && task.note.startsWith("检查完毕")) return "预检完成";
   return taskLabels[task.status];
 }
 
@@ -148,12 +148,15 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
   const continuing = task.mode === "send" || task.sent > 0 || task.unknown > 0;
   const done = task.sent + task.skipped + task.unknown + (task.mode === "check" ? task.checked : 0);
   const locked = busy || remove.isPending || action.isPending || !detail.data || !!detail.error;
-  function send(operation: "send" | "retrySend") {
+  function send(operation: "send" | "retrySend" | "retryErrors") {
     if (!detail.data || locked) return;
-    const retryOnly = operation === "retrySend";
-    const scope = retryOnly ? "仅重试查询超时的订单，匹配并通过查重后实际发送。其他买家不受影响。"
-      : hasTimeouts ? `包含 ${task.timedOut} 笔查询超时订单，每笔重试一次。` : "";
-    const count = retryOnly ? task.timedOut : remaining;
+    let scope = hasTimeouts ? `包含 ${task.timedOut} 笔查询超时订单，每笔重试一次。` : "";
+    let count = remaining;
+    if (operation === "retrySend" || operation === "retryErrors") {
+      const errors = operation === "retryErrors";
+      count = errors ? task.retryable : task.timedOut;
+      scope = `仅重试${errors ? "尚未点击发送的异常" : "查询超时的"}订单，匹配并通过查重后实际发送。其他买家不受影响。`;
+    }
     const confirmed = window.confirm(
       `确认通过 ${task.storeName} 实际发送？\n\n任务「${task.name}」最多还会联系 ${count} 位买家。${scope}已发送和待核实记录不会重发。发现异常时，最多可能有 ${maxBuyerReceipts} 条消息已发出但尚未核实。请确认符合平台沟通规则。\n\n${detail.data.message}`
     );
@@ -164,6 +167,10 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
       <section className="bm-card bm-stack">
         <div className="bm-line">
           <div className="bm-grow"><h3>{task.name}</h3><p>{task.storeName} · {new Date(task.createdAt).toLocaleString()}</p></div>
+          <a className="secondary-button" href={`/api/buyer-messages/${task.id}/diagnostics`} download
+            title="导出本任务的异常、处理结果及操作时间，不含买家信息和消息正文">
+            <Download size={15} />导出诊断日志
+          </a>
           {!running && <>
             <button className="secondary-button" disabled={locked} onClick={() => detail.data && edit(detail.data.message)}>
               <Pencil size={15} />编辑任务
@@ -189,7 +196,7 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
           {task.note && <p>{task.note}</p>}
         </div>
         {detail.data && <details open={task.status === "draft"}><summary>消息正文</summary><div className="bm-message">{detail.data.message}</div></details>}
-        {!running && task.status !== "completed" && <p>预检可选。最多用 3 个标签页并行检查，先查完的先处理。消息逐条点击发送，另用 1 个常驻聊天页核对，最多 {maxBuyerReceipts} 条等待核对。</p>}
+        {!running && task.status !== "completed" && <p>预检可选。最多用 3 个标签页并行检查，先查完的先处理。消息逐条点击发送，常驻聊天页每批核对最多 3 条，未满一批约 6 秒开始核对，最多 {maxBuyerReceipts} 条等待核对。</p>}
         {hasTimeouts && <p role="status">
           有 {task.timedOut} 笔查询超时，尚未点击发送。请保持 Lotmi 工作窗口可见。
           {!running && task.status !== "completed" && "开始或继续发送时会一并重试，每笔一次。"}
@@ -218,6 +225,18 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
             </button>
             <p>批量重试仅处理查询超时的订单，匹配并通过查重后会实际发送。</p>
           </div>}
+          {task.retryable > 0 && <div className="bm-line">
+            <button className="secondary-button" disabled={locked} onClick={() => send("retryErrors")}>
+              <Send size={16} />批量重试异常订单（{task.retryable} 笔）
+            </button>
+            <p>仅重试确认尚未点击发送的异常订单。继续发送时会保留这批记录，供单独处理。</p>
+          </div>}
+          {task.unknown > 0 && <div className="bm-line">
+            <button className="secondary-button" disabled={locked} onClick={() => action.mutate("verifyUnknown")}>
+              <ScanSearch size={16} />批量核实待核实订单（不发送）
+            </button>
+            <p>只读核对卖家消息、买家和货件。无法确认的记录仍保留为待核实。</p>
+          </div>}
         </>}
         {remove.error && <div role="alert">{remove.error.message}</div>}
         {(detail.error || action.error) && <div role="alert">{detail.error?.message ?? action.error?.message}</div>}
@@ -226,10 +245,14 @@ function TaskPanel({ task, busy, edit, onRemoved }: TaskPanelProps) {
       <section className="bm-card bm-stack">
         <div className="bm-line">
           <h3 className="bm-grow">买家明细</h3>
+          {task.retryable > 0 && <button className="secondary-button" onClick={() => { setFilter("retryable"); setPage(1); }}>
+            异常待重试 {task.retryable}
+          </button>}
           <label className="field"><select aria-label="筛选状态" value={filter} onChange={event => { setFilter(event.target.value); setPage(1); }}>
             <option value="">全部状态</option>
             <option value="unmatched">订单未匹配</option>
             <option value="timedOut">查询超时</option>
+            <option value="retryable">异常待重试</option>
             {Object.entries(itemLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
         </div>

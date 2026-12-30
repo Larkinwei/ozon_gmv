@@ -241,7 +241,7 @@ export async function buildAdminApp(dependencies: AppDependencies): Promise<Fast
   const stockPrep = new StockPrepService(database, settings, config);
   registerStockPrepRoutes(app, stockPrep, stores, syncService);
   const buyerMessages = new BuyerMessageService(database);
-  registerBuyerMessageRoutes(app, buyerMessages, stores);
+  registerBuyerMessageRoutes(app, buyerMessages, stores, config.APP_VERSION);
   app.addHook("onClose", async () => buyerMessages.stop());
   registerPerformanceAdsRoutes(app, performanceAds);
   registerFinanceRoutes(app, finance);

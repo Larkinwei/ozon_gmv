@@ -21,6 +21,7 @@ export interface BuyerMessageTask {
   sent: number;
   skipped: number;
   timedOut: number;
+  retryable: number;
   unknown: number;
 }
 
@@ -39,5 +40,5 @@ export interface BuyerMessageDetail {
   count: number;
 }
 
-export const buyerMessageActions = ["check", "recheck", "send", "retrySend", "pause"] as const;
+export const buyerMessageActions = ["check", "recheck", "send", "retrySend", "retryErrors", "verifyUnknown", "pause"] as const;
 export type BuyerMessageAction = typeof buyerMessageActions[number];

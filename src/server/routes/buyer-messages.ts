@@ -15,7 +15,7 @@ const fields = z.object({
   message: z.string().trim().min(1).max(3000).refine(value => !value.includes("\0")),
 });
 
-export function registerBuyerMessageRoutes(app: FastifyInstance, service: BuyerMessageService, stores: StoresRepository) {
+export function registerBuyerMessageRoutes(app: FastifyInstance, service: BuyerMessageService, stores: StoresRepository, version: string) {
   const auth = { preHandler: requireSession };
   const stale = { message: "任务已修改或删除，请刷新页面重新核对" };
   function current(request: FastifyRequest, id: string) {
@@ -23,11 +23,19 @@ export function registerBuyerMessageRoutes(app: FastifyInstance, service: BuyerM
     return service.current(id, revision);
   }
   app.get(base, auth, async () => service.list());
+  app.get(base + "/:id/diagnostics", auth, async (request, reply) => {
+    const { id } = params.parse(request.params);
+    const report = service.diagnostics(id);
+    if (!report) return reply.code(404).send({ message: "任务不存在" });
+    return reply.header("Cache-Control", "no-store")
+      .header("Content-Disposition", `attachment; filename="GMV-buyer-diagnostics-${Date.now()}.json"`)
+      .send({ version, ...report });
+  });
   app.get(base + "/:id", auth, async (request, reply) => {
     const { id } = params.parse(request.params);
     const query = z.object({
       page: z.coerce.number().int().min(1).max(500),
-      filter: z.enum(["", "pending", "checked", "sent", "sending", "skipped", "unknown", "unmatched", "timedOut"]),
+      filter: z.enum(["", "pending", "checked", "sent", "sending", "skipped", "unknown", "unmatched", "timedOut", "retryable"]),
     }).parse(request.query);
     return service.detail(id, query.page, query.filter) ?? reply.code(404).send({ message: "任务不存在" });
   });

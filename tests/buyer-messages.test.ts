@@ -12,6 +12,7 @@ import { StoresRepository } from "../src/server/db/stores-repository";
 import { registerBuyerMessageRoutes } from "../src/server/routes/buyer-messages";
 import { createSessionPayload } from "../src/server/security/session";
 import { OpenCliMessageBrowser, type MessageBrowser } from "../src/server/services/buyer-message-browser";
+import { BeforeClickError } from "../src/server/services/buyer-message-errors";
 import { readRecipients } from "../src/server/services/buyer-message-import";
 import { BuyerMessageService } from "../src/server/services/buyer-message-service";
 import { createTestDatabase, type TestDatabaseContext } from "./test-context";
@@ -82,7 +83,8 @@ describe("buyer message queue", () => {
   const inspect = vi.fn<MessageBrowser["inspect"]>();
   const send = vi.fn<MessageBrowser["send"]>();
   const verify = vi.fn<MessageBrowser["verify"]>();
-  const browser = () => ({ inspect, send, verify, close: async () => undefined });
+  const verifyHistory = vi.fn<MessageBrowser["verifyHistory"]>();
+  const browser = () => ({ inspect, send, verifyHistory, verify, close: async () => undefined });
 
   beforeEach(async () => {
     context = createTestDatabase();
@@ -91,7 +93,8 @@ describe("buyer message queue", () => {
       fulfillmentModes: ["FBS"], apiKeyCiphertext: "test", apiKeyExpiresAt: null });
     inspect.mockReset().mockResolvedValue("ready");
     send.mockReset().mockImplementation(async target => ({ chat: "chat-" + target.row }));
-    verify.mockReset().mockImplementation(async batch => ({ row: batch[0]!.row, confirmed: true }));
+    verifyHistory.mockReset().mockResolvedValue(false);
+    verify.mockReset().mockImplementation(async batch => batch.slice(0, 3).map(({ row }) => ({ row, confirmed: true })));
     service = new BuyerMessageService(context.database, browser);
   });
   afterEach(() => context.cleanup());
@@ -140,7 +143,7 @@ describe("buyer message queue", () => {
     const app = Fastify();
     await app.register(cookie, { secret: context.config.COOKIE_SECRET });
     await app.register(multipart);
-    registerBuyerMessageRoutes(app, service, stores);
+    registerBuyerMessageRoutes(app, service, stores, context.config.APP_VERSION);
     const url = "/api/buyer-messages";
     expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
     const form = new FormData();
@@ -158,6 +161,12 @@ describe("buyer message queue", () => {
     expect(service.list()[0]).toMatchObject({ total: 2, pending: 2, duplicates: 1, status: "draft" });
     expect(inspect).not.toHaveBeenCalled();
     const path = url + "/" + response.json().id;
+    const diagnostics = path + "/diagnostics";
+    expect((await app.inject({ method: "GET", url: diagnostics })).statusCode).toBe(401);
+    const log = await app.inject({ method: "GET", url: diagnostics, cookies });
+    expect(log.headers["content-disposition"]).toContain("attachment");
+    expect(log.json()).toMatchObject({ version: context.config.APP_VERSION, task: { total: 2 } });
+    expect(log.body).not.toMatch(/Спасибо|0123-0001-1|Test Store/);
     const update = new FormData();
     update.set("name", "新名称");
     update.set("message", "新正文");
@@ -214,7 +223,7 @@ describe("buyer message queue", () => {
       return "ready";
     });
     send.mockImplementation(async ({ row }) => {
-      if (row === 136) throw new Error("click timeout");
+      if (row === 136) throw new Error("Browser Bridge extension not connected");
       return { chat: "chat-" + row };
     });
     service.control(id, "send");
@@ -277,6 +286,10 @@ describe("buyer message queue", () => {
     context.database.prepare("UPDATE buyer_message_items SET unmatched=1,note='超时未匹配订单与买家会话'").run();
     service = new BuyerMessageService(context.database, browser);
     expect(service.list()[0]).toMatchObject({ status: "paused", timedOut: 2, pending: 0 });
+    send.mockImplementationOnce(async () => {
+      service.control(id, "pause");
+      return { chat: randomUUID() };
+    });
     verify.mockRejectedValueOnce(new Error("receipt lost"));
     service.control(id, "retrySend");
     await service.idle();
@@ -308,7 +321,7 @@ describe("buyer message queue", () => {
 
   it("retains deduplication after deleting a job with sent and uncertain rows", async () => {
     const { id } = service.create(input);
-    verify.mockResolvedValueOnce({ row: 2, confirmed: true }).mockRejectedValueOnce(new Error("lost receipt"));
+    verify.mockResolvedValueOnce([{ row: 2, confirmed: true }]).mockRejectedValueOnce(new Error("lost receipt"));
     service.control(id, "send");
     await service.idle();
     expect(() => service.edit(id, "changed", "different")).toThrow();
@@ -383,7 +396,7 @@ describe("buyer message queue", () => {
     const { id } = service.create({ ...input, recipients });
     let release!: () => void;
     verify.mockImplementationOnce(() => new Promise(resolve => {
-      release = () => resolve({ row: 2, confirmed: outcome !== "lost" });
+      release = () => resolve([{ row: 2, confirmed: outcome !== "lost" }]);
     }));
     service.control(id, "send");
     await new Promise(resolve => setImmediate(resolve));
@@ -399,8 +412,13 @@ describe("buyer message queue", () => {
       expect(service.list()[0]).toMatchObject({ status: "completed", sent: 12, sending: 0 });
       return;
     }
-    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 2, sent: outcome === "lost" ? 9 : 10 });
-    expect(service.detail(id, 1, "unknown")?.items.map(item => item.row)).toEqual(outcome === "lost" ? [2] : []);
+    if (outcome === "lost") {
+      expect(service.list()[0]).toMatchObject({ status: "completed", pending: 0, sent: 11, unknown: 1 });
+      expect(service.detail(id, 1, "unknown")?.items.map(item => item.row)).toEqual([2]);
+      return;
+    }
+    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 2, sent: 10 });
+    expect(service.detail(id, 1, "unknown")?.items.map(item => item.row)).toEqual([]);
     service.control(id, "send");
     await service.idle();
     expect(send.mock.calls.map(([target]) => target.row)).toEqual(recipients.map(t => t.row));
@@ -430,6 +448,7 @@ describe("buyer message queue", () => {
           events.push("clicked " + target.row);
           return { chat: "chat-" + current };
         },
+        verifyHistory,
         async verify(batch) {
           expect(tab).toBe(4);
           expect(verifying).toBe(false);
@@ -439,7 +458,7 @@ describe("buyer message queue", () => {
           const last = batch.at(-1)!;
           expect(last.chat).toBe("chat-" + last.row);
           events.push("verified " + last.row);
-          return { row: last.row, confirmed: true };
+          return [{ row: last.row, confirmed: true }];
         },
         async close() { events.push("close"); },
       };
@@ -455,13 +474,13 @@ describe("buyer message queue", () => {
 
   it("drains a pending receipt when the next click fails", async () => {
     const { id } = service.create({ ...input, recipients: [...input.recipients, { row: 4, buyer: "789", posting: "789-0001-1" }] });
-    verify.mockImplementationOnce(() => new Promise(resolve => setImmediate(() => resolve({ row: 2, confirmed: true }))));
+    verify.mockImplementationOnce(() => new Promise(resolve => setImmediate(() => resolve([{ row: 2, confirmed: true }]))));
     send.mockResolvedValueOnce({ chat: randomUUID() }).mockRejectedValueOnce(new Error("click timeout"));
     service.control(id, "send");
     await service.idle();
-    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 1, sent: 1, unknown: 1 });
+    expect(service.list()[0]).toMatchObject({ status: "completed", pending: 0, sent: 2, unknown: 1 });
     expect(service.detail(id, 1, "unknown")?.items.map(item => item.row)).toEqual([3]);
-    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(2);
   });
 
   it("discards prefetched results on pause before the first click", async () => {
@@ -497,6 +516,85 @@ describe("buyer message queue", () => {
     expect(service.detail(id, 1, "skipped")?.items[0]?.note).toBe("手动排除");
   });
 
+  it("isolates consecutive pre-click errors, exports safe diagnostics and retries only these rows", async () => {
+    const recipients = Array.from({ length: 9 }, (_, i) => ({ row: i + 2, buyer: String(i + 10), posting: (i + 10) + "-0001-1" }));
+    const { id } = service.create({ ...input, recipients });
+    inspect.mockRejectedValueOnce(new Error("target closed")).mockRejectedValueOnce(new Error("secret@example.com"))
+      .mockRejectedValueOnce(new Error("草稿")).mockRejectedValueOnce(new Error("target_navigated"))
+      .mockResolvedValueOnce("missing").mockResolvedValueOnce("duplicate").mockResolvedValueOnce("unmatched");
+    send.mockRejectedValueOnce(new BeforeClickError("发送操作已过期"));
+    service.control(id, "send");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "completed", sent: 1, timedOut: 1, retryable: 5, unknown: 0 });
+    expect(service.detail(id, 1, "retryable")?.items.map(item => item.row)).toEqual([2, 3, 4, 5, 9]);
+    const report = service.diagnostics(id);
+    expect(report?.events).toContainEqual(expect.objectContaining({ row: 2, stage: "检查会话", reason: "工作标签页丢失" }));
+    expect(JSON.stringify(report)).not.toMatch(/secret|example.com|0001-1|Спасибо|Test Store|buyer"|posting"/);
+    inspect.mockClear().mockResolvedValueOnce("duplicate");
+    send.mockClear();
+    service.control(id, "retryErrors");
+    await service.idle();
+    expect(inspect.mock.calls.map(([item]) => item.row)).toEqual([2, 3, 4, 5, 9]);
+    expect(send.mock.calls.map(([item]) => item.row)).toEqual([3, 4, 5, 9]);
+    expect(service.list()[0]).toMatchObject({ status: "completed", sent: 5, timedOut: 1, retryable: 0 });
+    expect(() => service.control(id, "retryErrors")).toThrow();
+    service.remove(id);
+    expect(context.database.prepare("SELECT * FROM buyer_message_events").all()).toEqual([]);
+  });
+
+  it("continues after an uncertain click and a broken verifier, then checks history without resending", async () => {
+    const recipients = Array.from({ length: 8 }, (_, i) => ({ row: i + 2, buyer: String(i + 10), posting: (i + 10) + "-0001-1" }));
+    const { id } = service.create({ ...input, recipients });
+    send.mockRejectedValueOnce(new Error("click timeout"));
+    verify.mockRejectedValueOnce(new Error("target closed"));
+    service.control(id, "send");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "completed", sent: 6, unknown: 2, retryable: 0 });
+    expect(() => service.control(id, "retryErrors")).toThrow();
+    verifyHistory.mockResolvedValueOnce(true);
+    service.control(id, "verifyUnknown");
+    await service.idle();
+    expect(verifyHistory.mock.calls.map(([item]) => item.row)).toEqual([2, 3]);
+    expect(service.list()[0]).toMatchObject({ status: "completed", sent: 7, unknown: 1 });
+    expect(inspect).toHaveBeenCalledTimes(8);
+    expect(send).toHaveBeenCalledTimes(8);
+  });
+
+  it.each(["登录失效", "extension_not_connected", "无法打开浏览器", "平台限制发送"])("pauses on %s", async error => {
+    const { id } = service.create(input);
+    inspect.mockRejectedValueOnce(new Error(error));
+    service.control(id, "send");
+    await service.idle();
+    expect(service.list()[0]).toMatchObject({ status: "paused", pending: 2, note: expect.stringContaining("检查会话时暂停") });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("batches fast receipts and flushes the tail without waiting for more clicks", async () => {
+    const recipients = Array.from({ length: 26 }, (_, i) => ({ row: i + 2, buyer: String(i + 10), posting: (i + 10) + "-0001-1" }));
+    const { id } = service.create({ ...input, recipients });
+    service.control(id, "send");
+    await service.idle();
+    expect(verify.mock.calls.map(([batch]) => batch.length)).toEqual([3, 3, 3, 3, 3, 3, 3, 3, 2]);
+    expect(service.list()[0]).toMatchObject({ sent: 26, unknown: 0 });
+  });
+
+  it("checks a single receipt after six seconds when another order stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const { id } = service.create(input);
+      inspect.mockResolvedValueOnce("ready").mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve("missing"), 9000)));
+      service.control(id, "send");
+      await vi.advanceTimersByTimeAsync(5999);
+      expect(verify).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(verify).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3000);
+      await service.idle();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("holds uncertain clicks across restart, resume and reimport", async () => {
     const { id } = service.create(input);
     context.database.prepare("UPDATE buyer_message_tasks SET status='running',mode='send'").run();
@@ -506,7 +604,7 @@ describe("buyer message queue", () => {
     send.mockRejectedValueOnce(new Error("timeout"));
     service.control(id, "send");
     await service.idle();
-    expect(service.list()[0]).toMatchObject({ status: "paused", unknown: 2 });
+    expect(service.list()[0]).toMatchObject({ status: "completed", unknown: 2 });
     service.control(service.create(input).id, "send");
     await service.idle();
     expect(service.list()[0]).toMatchObject({ status: "completed", skipped: 2 });
@@ -567,10 +665,12 @@ it("executes actual OpenCLI page scripts against a local chat fixture, rechecks 
   expect(clicked).not.toHaveBeenCalled();
   expect(await browser.send(target)).toEqual({ chat });
   const verifier = new OpenCliMessageBrowser();
-  expect(await verifier.verify([{ ...target, chat, clickedAt: Date.now() - 15000 }])).toEqual({ row: 2, confirmed: true });
+  expect(await verifier.verify([{ ...target, chat, clickedAt: Date.now() - 15000 }])).toEqual([{ row: 2, confirmed: true }]);
   await verifier.close();
   expect(clicked).toHaveBeenCalledTimes(1);
   expect(await browser.inspect(target)).toBe("duplicate");
+  expect(await browser.verifyHistory(target)).toBe(true);
+  expect(clicked).toHaveBeenCalledTimes(1);
   await browser.close();
   dom.window.close();
 });
@@ -583,7 +683,7 @@ it("reloads a stalled order and uses the exact chat for an overdue receipt witho
     const states = ["redirecting", "ready", "clicked"];
     sdk.goto.mockImplementation(async url => { opens.push(url); });
     sdk.evaluate.mockImplementation(async () => {
-      if (!states.length) return { row: 2, confirmed: true };
+      if (!states.length) return [{ row: 2, confirmed: true }];
       const state = states.shift();
       if (state === "redirecting") vi.setSystemTime(Date.now() + 13000);
       return { state, chat: state === "redirecting" ? "" : chat };
@@ -595,7 +695,7 @@ it("reloads a stalled order and uses the exact chat for an overdue receipt witho
     await vi.runAllTimersAsync();
     expect(await job).toEqual({ chat });
     const verifier = new OpenCliMessageBrowser();
-    expect(await verifier.verify([{ ...target, chat, clickedAt: Date.now() - 15000 }])).toEqual({ row: 2, confirmed: true });
+    expect(await verifier.verify([{ ...target, chat, clickedAt: Date.now() - 15000 }])).toEqual([{ row: 2, confirmed: true }]);
     expect(states).toEqual([]);
     expect(opens).toHaveLength(3);
     expect(opens[0]).toContain(target.posting);
@@ -772,10 +872,29 @@ it("uses one receipt page, watches the list and confirms only an exact seller bu
   const page = new OpenCliMessageBrowser();
   try {
     setTimeout(() => list.append(row), 15);
-    expect(await page.verify(batch)).toEqual({ row: item.row, confirmed: true });
+    expect(await page.verify(batch)).toEqual([{ row: item.row, confirmed: true }]);
     expect(rendered).toBe(true);
     bubble.innerText += "\n发送失败";
-    expect(await page.verify(batch)).toEqual({ row: item.row, confirmed: false });
+    expect(await page.verify(batch)).toEqual([{ row: item.row, confirmed: false }]);
+    const other = batch[0]!;
+    const second = doc.createElement("div");
+    second.setAttribute("preview", "");
+    second.setAttribute("deeplink", "?id=" + other.chat);
+    second.innerText = other.message;
+    for (const text of ["ID " + other.buyer, other.message]) {
+      const span = doc.createElement("span");
+      span.innerText = text;
+      second.append(span);
+    }
+    second.onclick = () => {
+      dom.window.history.replaceState({}, "", url + "&id=" + other.chat);
+      bubble.innerText = expected.replace(item.posting, other.posting);
+      panel.innerText = "ID " + other.buyer + "\n买家\n" + bubble.innerText;
+    };
+    list.append(second);
+    sdk.evaluate.mockClear();
+    expect(await page.verify(batch)).toEqual([{ row: other.row, confirmed: true }, { row: item.row, confirmed: true }]);
+    expect(sdk.evaluate).toHaveBeenCalledTimes(1);
     doc.body.innerText = "Other\nCH\n帮助中心";
     await expect(page.verify(batch)).rejects.toThrow("店铺");
     expect(sdk.goto).toHaveBeenCalledTimes(1);

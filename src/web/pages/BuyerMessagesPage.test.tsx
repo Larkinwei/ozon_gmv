@@ -22,7 +22,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-const noTime = { startedAt: null, checkMs: 0, sendMs: 0 };
+const noTime = { retryable: 0, startedAt: null, checkMs: 0, sendMs: 0 };
 
 it("shows the live total and separates preflight time from the current send", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
@@ -30,7 +30,7 @@ it("shows the live total and separates preflight time from the current send", as
   vi.mocked(buyerMessages.list).mockResolvedValue([{
     id: "task", revision: 1, storeId: "1", name: "回访", storeName: "Mock", status: "running", mode: "send",
     createdAt: Date.now() - 7200000, startedAt: Date.now() - 9000, checkMs: 65000, sendMs: 3585000,
-    pending: 1, total: 11, checked: 0, sending: 10, sent: 0, skipped: 0, timedOut: 0, unknown: 0, duplicates: 0, note: "",
+    retryable: 0, pending: 1, total: 11, checked: 0, sending: 10, sent: 0, skipped: 0, timedOut: 0, unknown: 0, duplicates: 0, note: "",
   }]);
   vi.mocked(buyerMessages.detail).mockResolvedValue({ count: 1, message: "测试", items: [] });
   render(<QueryClientProvider client={client}><BuyerMessagesPage /></QueryClientProvider>);
@@ -162,5 +162,32 @@ it.each(["paused", "completed"] as const)("confirms timeout-only sends separatel
   confirm.mockReturnValueOnce(true);
   fireEvent.click(retry);
   await waitFor(() => expect(buyerMessages.control).toHaveBeenCalledExactlyOnceWith("task", 7, "retrySend"));
+  client.clear();
+});
+
+it("separates error retry, read-only verification and diagnostic download after completion", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.mocked(buyerMessages.list).mockResolvedValue([{
+    ...noTime, id: "task", revision: 3, storeId: "1", name: "回访", storeName: "Mock", status: "completed", mode: "send",
+    createdAt: Date.now(), pending: 0, total: 9, checked: 0, sending: 0, sent: 2, skipped: 6, timedOut: 3,
+    retryable: 2, unknown: 1, duplicates: 0, note: "",
+  }]);
+  vi.mocked(buyerMessages.detail).mockResolvedValue({ count: 0, message: "示例正文", items: [] });
+  vi.mocked(buyerMessages.control).mockResolvedValue({ ok: true });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  render(<QueryClientProvider client={client}><BuyerMessagesPage /></QueryClientProvider>);
+  await screen.findByText("示例正文");
+  expect(screen.getByText("导出诊断日志")).toHaveAttribute("href", "/api/buyer-messages/task/diagnostics");
+  const retry = screen.getByRole("button", { name: /批量重试异常订单/ });
+  fireEvent.click(retry);
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("最多还会联系 2 位买家"));
+  expect(buyerMessages.control).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  await waitFor(() => expect(buyerMessages.control).toHaveBeenCalledWith("task", 3, "retryErrors"));
+  const verify = screen.getByText("批量核实待核实订单（不发送）");
+  await waitFor(() => expect(verify).toBeEnabled());
+  fireEvent.click(verify);
+  await waitFor(() => expect(buyerMessages.control).toHaveBeenCalledWith("task", 3, "verifyUnknown"));
+  expect(confirm).toHaveBeenCalledTimes(2);
   client.clear();
 });
